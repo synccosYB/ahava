@@ -67,7 +67,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useQuery } from "@tanstack/react-query";
 import { usePermissions } from "@/hooks/use-permissions";
-import type { TimeOffRequest, AttendanceException } from "@shared/schema";
+import type { TimeOffRequest, AttendanceException, SystemAlert } from "@shared/schema";
 
 type NavItem = {
   title: string;
@@ -205,7 +205,9 @@ function NavLinkItem({
         </Link>
       </SidebarMenuButton>
       {badge !== undefined && badge > 0 && (
-        <SidebarMenuBadge data-testid={badgeTestId}>{badge}</SidebarMenuBadge>
+        <SidebarMenuBadge data-testid={badgeTestId}>
+          {badge > 99 ? "99+" : badge}
+        </SidebarMenuBadge>
       )}
     </SidebarMenuItem>
   );
@@ -345,6 +347,27 @@ export function AppSidebar() {
     (pendingRequests?.length || 0) + (pendingExceptions?.length || 0);
   const exceptionCount = pendingExceptions?.length || 0;
 
+  // Live count of open system alerts (overtime warnings, etc.) for the sidebar
+  // "Alerts" badge — polls so it lights up on its own without opening the page.
+  // Bypasses the server read-cache (no-store): alerts can be raised by a
+  // background job, which doesn't invalidate the per-user request cache.
+  const { data: openAlerts } = useQuery<SystemAlert[]>({
+    queryKey: ["/api/alerts", "open-count"],
+    enabled: isManager && has("alerts.view"),
+    refetchInterval: 60_000,
+    queryFn: async ({ signal }) => {
+      const res = await fetch("/api/alerts?status=open", {
+        credentials: "include",
+        cache: "no-store",
+        headers: { "Cache-Control": "no-store" },
+        signal,
+      });
+      if (!res.ok) throw new Error("Failed to fetch open alerts");
+      return res.json();
+    },
+  });
+  const openAlertsCount = openAlerts?.length || 0;
+
   const youItems: NavItem[] = isAdmin
     ? youItemsCommon
     : [...youItemsCommon, userManualItem];
@@ -401,12 +424,18 @@ export function AppSidebar() {
                   key={item.href}
                   item={item}
                   badge={
-                    item.title === "Requests & Approvals" ? pendingCount : undefined
+                    item.title === "Requests & Approvals"
+                      ? pendingCount
+                      : item.title === "Alerts"
+                        ? openAlertsCount
+                        : undefined
                   }
                   badgeTestId={
                     item.title === "Requests & Approvals"
                       ? "badge-pending-approvals"
-                      : undefined
+                      : item.title === "Alerts"
+                        ? "badge-open-alerts"
+                        : undefined
                   }
                 />
               ))}

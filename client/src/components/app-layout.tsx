@@ -5,6 +5,7 @@ import { Separator } from "@/components/ui/separator";
 import { SynkDexWidget } from "@/components/synkdex-widget";
 import { TimeClockWidget } from "@/components/time-clock-widget";
 import { PwaInstallPrompt } from "@/components/pwa-install-prompt";
+import { OvertimeAlertWatcher } from "@/components/overtime-alert-watcher";
 import {
   Tooltip,
   TooltipContent,
@@ -57,6 +58,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
         </main>
       </SidebarInset>
       {showTimeClockWidget && <TimeClockWidget />}
+      <OvertimeAlertWatcher />
       <SynkDexWidget />
     </SidebarProvider>
   );
