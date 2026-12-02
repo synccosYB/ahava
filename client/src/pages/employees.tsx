@@ -88,12 +88,15 @@ function CompactTags({ names, max = 3, testIdPrefix }: { names: string[]; max?: 
 // only (no security) — mirrors the Time Sheet Review / Reports save-as-default.
 type EmployeeSortOrder = "name_asc" | "name_desc" | "last_name_asc" | "last_name_desc";
 const EMPLOYEE_SORT_ORDERS: EmployeeSortOrder[] = ["name_asc", "name_desc", "last_name_asc", "last_name_desc"];
+type EmployeeStatusFilter = "all" | "active" | "inactive";
+const EMPLOYEE_STATUS_FILTERS: EmployeeStatusFilter[] = ["all", "active", "inactive"];
 type EmployeeFilterDefaults = {
   deptIds: string[];
   locIds: string[];
   companyIds: string[];
   taxClasses: string[];
   certStatuses: string[];
+  status: EmployeeStatusFilter;
   sort: EmployeeSortOrder;
 };
 function employeesPrefKey(userId: string | undefined) {
@@ -111,6 +114,7 @@ function loadEmployeeDefaults(userId: string | undefined): EmployeeFilterDefault
       companyIds: arr(v.companyIds),
       taxClasses: arr(v.taxClasses),
       certStatuses: arr(v.certStatuses),
+      status: EMPLOYEE_STATUS_FILTERS.includes(v.status as EmployeeStatusFilter) ? (v.status as EmployeeStatusFilter) : "all",
       sort: EMPLOYEE_SORT_ORDERS.includes(v.sort as EmployeeSortOrder) ? (v.sort as EmployeeSortOrder) : "name_asc",
     };
   } catch {
@@ -214,6 +218,7 @@ export default function EmployeesPage() {
     setDraftCompanyIds(d.companyIds); setAppliedCompanyIds(d.companyIds);
     setDraftTaxClasses(d.taxClasses); setAppliedTaxClasses(d.taxClasses);
     setDraftCertStatuses(d.certStatuses); setAppliedCertStatuses(d.certStatuses);
+    setStatusFilter(d.status);
     setSortOrder(d.sort);
   }, [currentUser?.id, initialDepartment]);
 
@@ -227,6 +232,7 @@ export default function EmployeesPage() {
           companyIds: appliedCompanyIds,
           taxClasses: appliedTaxClasses,
           certStatuses: appliedCertStatuses,
+          status: EMPLOYEE_STATUS_FILTERS.includes(statusFilter as EmployeeStatusFilter) ? (statusFilter as EmployeeStatusFilter) : "all",
           sort: sortOrder,
         } satisfies EmployeeFilterDefaults),
       );
