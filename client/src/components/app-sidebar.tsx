@@ -205,7 +205,9 @@ function NavLinkItem({
         </Link>
       </SidebarMenuButton>
       {badge !== undefined && badge > 0 && (
-        <SidebarMenuBadge data-testid={badgeTestId}>{badge}</SidebarMenuBadge>
+        <SidebarMenuBadge data-testid={badgeTestId}>
+          {badge > 99 ? "99+" : badge}
+        </SidebarMenuBadge>
       )}
     </SidebarMenuItem>
   );
