@@ -572,7 +572,11 @@ export const DEFAULT_PTO_RULES = {
   personalHoursPerYear: 40,
   holidayPayEnabled: true,
   holidayPtoDeduction: false,
-  holidayOtExclusion: true,
+  // Overtime counts ALL actual worked hours toward the weekly 40h threshold,
+  // regardless of schedule (per the owner): hours on a non-scheduled ("holiday")
+  // day are NOT excluded from overtime. Pairs with migration 0095, which turns
+  // this off on existing stored PTO policies.
+  holidayOtExclusion: false,
   expirationDate: null as string | null,
   requireApproval: true,
   maxConsecutiveHours: 80,
