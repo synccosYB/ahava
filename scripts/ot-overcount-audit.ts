@@ -1,18 +1,21 @@
 /**
  * Overtime over-count audit (READ-ONLY).
  *
- * Lists, for a payroll period, each employee whose overtime CHANGES under the
- * weekly-only rule (migration 0095): their current/live overtime vs. the
- * weekly-only overtime (hours over 40 per Thu–Wed workweek, counting ALL actual
- * worked hours regardless of schedule), and the difference.
+ * For a payroll period, lists each employee whose overtime DIFFERS between the
+ * old daily-overtime rule and the new weekly-only rule (migration 0095):
  *
- *   • delta > 0  → OVER-counted today (daily OT that will go away once fixed)
- *   • delta < 0  → UNDER-counted today (e.g. someone who worked unscheduled days,
- *                  whose hours were being dropped from the weekly 40h threshold)
+ *   • delta > 0  → OVER-counted under the old rule (daily OT that should not have
+ *                  applied — the main thing to catch before a batch goes out).
+ *   • delta < 0  → UNDER-counted under the old rule (e.g. someone who worked
+ *                  unscheduled days, whose hours were being dropped from the
+ *                  weekly 40h threshold).
  *
- * Intended to be run BEFORE the fix is deployed, so "current OT" reflects the old
- * daily-overtime behavior. After the fix is live, current OT already equals
- * weekly-only and every delta is ~0 (which is itself a good post-deploy check).
+ * It RECONSTRUCTS both figures from the SAME current worked-hours data, so it
+ * works even AFTER the fix is live: migration 0095 changed only policy values,
+ * not anyone's punches, hours, or schedules. The old rule is reconstructed as
+ * the Default Attendance Policy's pre-fix values (daily threshold 8h,
+ * holiday-OT-exclusion on); the new rule is weekly-only with all hours counted.
+ * No pre-migration database snapshot is required.
  *
  * It writes NOTHING — pure reporting. Safe to run against production.
  *
@@ -25,21 +28,44 @@ import { storage } from "../server/storage";
 import { buildEmployeeTimesheet } from "../server/timesheetService";
 import { resolvePayCalcPolicy, computeWeeklyHours, round2, type PayCalcPolicy } from "../server/payrollEngine";
 
+/** The Default Attendance Policy's daily OT threshold before migration 0095. */
+export const PRE_FIX_DAILY_OT_THRESHOLD = 8;
+
+function utcDayOfWeek(dateStr: string): number {
+  return new Date(`${dateStr}T00:00:00Z`).getUTCDay();
+}
+
+/** Total premium (overtime + double-time) hours a policy books for these days. */
+function premiumHours(days: { date: string; hours: number; isHoliday: boolean }[], policy: PayCalcPolicy): number {
+  const s = computeWeeklyHours(days, policy).summary;
+  return round2((s.overtimeHours || 0) + (s.doubleTimeHours || 0));
+}
+
 /**
- * Weekly-only overtime for a set of per-day worked hours: no daily OT, and ALL
- * worked hours count toward the weekly threshold (holidayOtExclusion off, so
- * isHoliday is irrelevant). Reuses the real payroll engine so it matches what
- * production computes after migration 0095. Exported for testing.
+ * Reconstruct the old (daily) vs new (weekly-only) overtime for one employee's
+ * per-day worked hours, using their schedule to decide which days are
+ * "holidays" (non-scheduled). Exported for testing.
  */
-export function weeklyOnlyOvertimeFor(
+export function reconstructOvertime(
   entries: { date: string; totalHours: number | null }[],
+  scheduledDays: number[],
   policy: PayCalcPolicy,
-): number {
-  const weeklyPolicy: PayCalcPolicy = { ...policy, otThresholdDaily: null, holidayOtExclusion: false };
+): { oldOT: number; newOT: number; delta: number; totalHours: number } {
   const days = entries
     .filter((e) => (e.totalHours ?? 0) > 0)
-    .map((e) => ({ date: e.date, hours: e.totalHours as number, isHoliday: false }));
-  return round2(computeWeeklyHours(days, weeklyPolicy).summary.overtimeHours || 0);
+    .map((e) => ({
+      date: e.date,
+      hours: e.totalHours as number,
+      // A day is a "holiday" (non-worked per the schedule) only when the employee
+      // HAS a schedule and this weekday isn't in it — same rule the ledger uses.
+      isHoliday: scheduledDays.length > 0 && !scheduledDays.includes(utcDayOfWeek(e.date)),
+    }));
+  const totalHours = round2(days.reduce((s, d) => s + d.hours, 0));
+  const oldPolicy: PayCalcPolicy = { ...policy, otThresholdDaily: PRE_FIX_DAILY_OT_THRESHOLD, holidayOtExclusion: true };
+  const newPolicy: PayCalcPolicy = { ...policy, otThresholdDaily: null, holidayOtExclusion: false };
+  const oldOT = premiumHours(days, oldPolicy);
+  const newOT = premiumHours(days, newPolicy);
+  return { oldOT, newOT, delta: round2(oldOT - newOT), totalHours };
 }
 
 function fmtHm(hours: number): string {
@@ -62,27 +88,20 @@ async function main() {
   const users = await storage.getAllUsers();
   const active = users.filter((u) => !u.deactivatedAt);
 
-  type Row = { name: string; email: string | null; total: number; oldOT: number; newOT: number; delta: number };
+  type Row = { name: string; total: number; oldOT: number; newOT: number; delta: number };
   const rows: Row[] = [];
-  let migrationApplied: boolean | null = null;
   let errors = 0;
 
   for (const u of active) {
     try {
       const policy = await resolvePayCalcPolicy(u);
-      if (migrationApplied === null) migrationApplied = policy.otThresholdDaily == null;
-
       const ts = await buildEmployeeTimesheet(u, start, end);
-      const oldOT = round2(ts.totals.overtimeHours || 0);
+      const schedules = await storage.getEmployeeSchedules(u.id);
+      const scheduledDays = schedules.filter((s) => s.isActive).map((s) => s.dayOfWeek);
 
-      // Weekly-only recompute via the REAL engine: no daily OT, all worked hours
-      // count toward the weekly threshold (holidayOtExclusion off → isHoliday is
-      // irrelevant, so false is exact here).
-      const newOT = weeklyOnlyOvertimeFor(ts.entries, policy);
-
-      const delta = round2(oldOT - newOT);
+      const { oldOT, newOT, delta, totalHours } = reconstructOvertime(ts.entries, scheduledDays, policy);
       if (Math.abs(delta) >= 0.01) {
-        rows.push({ name: `${u.firstName ?? ""} ${u.lastName ?? ""}`.trim() || u.email || u.id, email: u.email, total: round2(ts.totals.totalHours || 0), oldOT, newOT, delta });
+        rows.push({ name: `${u.firstName ?? ""} ${u.lastName ?? ""}`.trim() || u.email || u.id, total: totalHours, oldOT, newOT, delta });
       }
     } catch (e) {
       errors++;
@@ -94,30 +113,27 @@ async function main() {
 
   console.log(`\nOvertime over-count audit — ${start} to ${end}`);
   console.log(`Scanned ${active.length} active employees.` + (errors ? ` (${errors} skipped on error)` : ""));
-  if (migrationApplied) {
-    console.log("NOTE: this database already has the weekly-only fix applied, so 'current OT' is\nalready weekly-only and deltas should be ~0. Run against the PRE-fix database to\nsee the over-counts.");
-  }
-  console.log("");
+  console.log("Old rule = daily OT (>8h/day) + holiday-exclusion; New rule = weekly-only (>40h/week, all hours).\n");
 
   if (rows.length === 0) {
     console.log("No employees have an overtime change for this period.");
     return;
   }
 
-  console.log(pad("Employee", 28) + pad("Total", 11) + pad("Current OT", 13) + pad("Weekly-only", 13) + "Change");
-  console.log("-".repeat(78));
+  console.log(pad("Employee", 28) + pad("Total", 11) + pad("Old OT", 12) + pad("New OT", 12) + "Change");
+  console.log("-".repeat(80));
   for (const r of rows) {
-    const change = (r.delta > 0 ? "-" : "+") + fmtHm(Math.abs(r.delta)) + (r.delta > 0 ? "  (over)" : "  (under)");
-    console.log(pad(r.name, 28) + pad(fmtHm(r.total), 11) + pad(fmtHm(r.oldOT), 13) + pad(fmtHm(r.newOT), 13) + change);
+    const change = (r.delta > 0 ? "-" : "+") + fmtHm(Math.abs(r.delta)) + (r.delta > 0 ? "  (was over)" : "  (was under)");
+    console.log(pad(r.name, 28) + pad(fmtHm(r.total), 11) + pad(fmtHm(r.oldOT), 12) + pad(fmtHm(r.newOT), 12) + change);
   }
-  console.log("-".repeat(78));
+  console.log("-".repeat(80));
 
   const over = rows.filter((r) => r.delta > 0);
   const under = rows.filter((r) => r.delta < 0);
   const overSum = round2(over.reduce((s, r) => s + r.delta, 0));
   const underSum = round2(under.reduce((s, r) => s + Math.abs(r.delta), 0));
-  console.log(`OVER-counted:  ${over.length} employees, ${fmtHm(overSum)} of overtime to be removed.`);
-  console.log(`UNDER-counted: ${under.length} employees, ${fmtHm(underSum)} of overtime to be added.`);
+  console.log(`OVER-counted:  ${over.length} employees, ${fmtHm(overSum)} of overtime that the old rule wrongly added.`);
+  console.log(`UNDER-counted: ${under.length} employees, ${fmtHm(underSum)} of overtime the old rule missed.`);
 }
 
 // Only run when invoked directly (not when imported by a test).
