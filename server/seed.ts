@@ -557,7 +557,11 @@ export async function seed() {
     personalHoursPerYear: 40,
     holidayPayEnabled: true,
     holidayPtoDeduction: false,
-    holidayOtExclusion: true,
+    // Overtime counts ALL actual worked hours toward the weekly 40h threshold,
+    // regardless of schedule (per the owner). So hours on a non-scheduled day are
+    // NOT excluded from overtime. (Seed re-runs overwrite the PTO rules, so this
+    // must stay false or it would undo migration 0095.)
+    holidayOtExclusion: false,
     expirationDate: null as string | null,
     requireApproval: true,
     maxConsecutiveHours: 80,
