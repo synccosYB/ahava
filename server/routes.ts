@@ -20,7 +20,7 @@ import { loadPolicyResolutionContext, getEffectivePolicy, getApplicablePolicies,
 import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDailyHours, computeWeeklyHours, computeSplitPay, computeGrossPay, round2, type PayCalcPolicy } from "./payrollEngine";
 import { getAllowedPunchSources, isPunchSourceAllowed, punchSourceBlockedMessage } from "@shared/punchSources";
 import { buildEmployeeTimesheet } from "./timesheetService";
-import { buildPayrollReport, formatSummaryCsv } from "./services/payrollReport";
+import { buildPayrollReport, formatSummaryCsv, formatDetailedCsv, splitReportEmployees, type ReportSplitDimension } from "./services/payrollReport";
 import { getLedgerForEmployee, getLedgerForEmployees, getPersistedHoursRollup, summarizeLedger, recomputeLedger } from "./attendanceLedger";
 import { validatePunchIntegrity, type ExistingPunchForValidation, type PunchValidationResult } from "./punchValidation";
 import { importEmployeesFromBuffer } from "./services/employeeImport";
@@ -12578,6 +12578,76 @@ export async function registerRoutes(
     } catch (error) {
       console.error("Error exporting payroll summary CSV:", error);
       handleRouteError(res, error, "Failed to export payroll summary CSV");
+    }
+  });
+
+  // Custom / split report: generate one CSV FILE per group when split by any of
+  // location / tax classification / payroll company / payroll processor
+  // (combinable), in summary or detailed format. Preview by default (no status
+  // change); pass preview:false to also mark the batch exported. Returns
+  // { files: [{ filename, content }] } so the client downloads each group.
+  app.post("/api/payroll/exports/:id/custom-report", requireAuth, requirePermission("payroll.export"), async (req: any, res) => {
+    try {
+      const VALID_DIMS: ReportSplitDimension[] = ["location", "taxClass", "payrollCompany", "processor"];
+      const body = (req.body ?? {}) as { format?: string; splitBy?: unknown; preview?: boolean };
+      const format = body.format === "detailed" ? "detailed" : "summary";
+      const preview = body.preview !== false; // default: preview (no status change)
+      const splitBy = Array.isArray(body.splitBy)
+        ? (body.splitBy.filter((d): d is ReportSplitDimension => VALID_DIMS.includes(d as ReportSplitDimension)))
+        : [];
+
+      const exp = await storage.getPayrollExport(String(req.params.id));
+      if (!exp) return res.status(404).json({ message: "Payroll export not found" });
+      if (!preview && exp.status === "locked") {
+        return res.status(400).json({ message: "Cannot export a locked payroll batch. Reopen it first." });
+      }
+
+      const report = await buildPayrollReport(String(req.params.id), { includeSuperAdmin: isSuperAdmin(req) });
+      if (!report) return res.status(404).json({ message: "Payroll export not found" });
+
+      const fmtDate = (dateStr: string): string => {
+        const [y, m, d] = dateStr.split("-").map((p) => parseInt(p, 10));
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        return `${days[dt.getUTCDay()]}, ${String(m).padStart(2, "0")}/${String(d).padStart(2, "0")}/${y}`;
+      };
+      const periodLabel = `${fmtDate(exp.startDate)} - ${fmtDate(exp.endDate)}`;
+      const slug = (s: string) => (s || "all").replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60) || "group";
+      const draftTag = preview ? "draft_" : "";
+      const fmtTag = format === "detailed" ? "detailed_" : "";
+
+      const groups = splitReportEmployees(report.employees, splitBy);
+      const files = groups.map((g) => {
+        const title = splitBy.length ? g.label : undefined;
+        const content = format === "detailed"
+          ? formatDetailedCsv(g.employees, periodLabel, title)
+          : formatSummaryCsv(g.employees, periodLabel, title);
+        const groupPart = splitBy.length ? `${slug(g.key)}_` : "";
+        return { filename: `payroll_${draftTag}${fmtTag}${groupPart}${exp.startDate}_to_${exp.endDate}.csv`, content };
+      });
+
+      if (!preview) {
+        const adminUser = req.authUser as User;
+        await storage.updatePayrollExport(exp.id, { status: "exported", exportedAt: new Date(), exportedBy: adminUser.id });
+        try {
+          const auditCtx = getAuditContext(req);
+          await writeAuditLog({
+            actorUserId: adminUser.id,
+            targetType: "payroll_export",
+            targetId: exp.id,
+            action: "payroll_export.exported",
+            newValue: { status: "exported", format, splitBy, files: files.length },
+            ...auditCtx,
+          });
+        } catch (sideErr) {
+          console.warn("Custom report side-effect (audit) failed; files still returned:", sideErr);
+        }
+      }
+
+      res.json({ files, groups: files.length, format, splitBy, preview });
+    } catch (error) {
+      console.error("Error generating custom payroll report:", error);
+      handleRouteError(res, error, "Failed to generate custom payroll report");
     }
   });
 
