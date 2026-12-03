@@ -140,10 +140,20 @@ export async function resolvePayCalcPolicy(employee: User, context?: PolicyResol
     getEffectivePolicy(employee.companyId, employee.id, "payroll", employee, context),
     getEffectivePolicy(employee.companyId, employee.id, "pto", employee, context),
   ]);
-  return buildPayCalcPolicy(att?.rules, pay?.rules, pto?.rules, {
+  const policy = buildPayCalcPolicy(att?.rules, pay?.rules, pto?.rules, {
     attendance: att?.version ?? null,
     payroll: pay?.version ?? null,
   });
+  // Ahava rule: weekly overtime counts ALL actual worked hours over 40/week,
+  // schedule-independent. Working a non-scheduled ("holiday") day must never drop
+  // those hours from the weekly threshold. Enforced here for every LIVE
+  // computation (timesheet, new batches, reports), so it holds regardless of a
+  // stale stored `holidayOtExclusion` value — and regardless of whether migration
+  // 0095 reached a given database. Already-sent batches keep their own FROZEN
+  // holidayOtExclusion (reconciliation reads the snapshot, not this resolver), so
+  // paid periods are unaffected.
+  policy.holidayOtExclusion = false;
+  return policy;
 }
 
 export interface DailyHoursSplit {
