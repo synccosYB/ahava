@@ -1,0 +1,114 @@
+/**
+ * Payroll round-trip reimport: CSV parse, number parse, and the before→after diff
+ * for summary (+/- deltas) and detailed (day overwrite). Pure logic.
+ *
+ * Importing payrollReimport pulls payrollEngine → db (needs DATABASE_URL at
+ * import), so run with a placeholder URL:
+ *   DATABASE_URL=postgres://x@localhost/x npx tsx server/__tests__/payrollReimport.test.ts
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  parseCsv, parseNum,
+  formatRoundtripSummaryCsv, formatRoundtripDetailedCsv,
+  diffSummary, diffDetailed,
+} from "../services/payrollReimport";
+import type { PayrollReportEmployee, PayrollReportDay } from "../services/payrollReport";
+
+function day(over: Partial<PayrollReportDay>): PayrollReportDay {
+  return {
+    employeeName: "P", clockNumber: "100", taxClassification: "W-2", payrollCompany: "", payee: "", payeeMemo: "",
+    amount: 0, payType: "Regular", department: "", location: "", payrollProcessor: "",
+    paidHours: 0, payRate: 20, dateWorked: "", sortDate: "2026-11-02", wasCorrected: false, bonusAmount: 0, bonusDescriptions: [],
+    ...over,
+  };
+}
+function emp(over: Partial<PayrollReportEmployee>): PayrollReportEmployee {
+  return {
+    employeeId: "u1", employeeName: "Test Person", clockNumber: "100", taxClassification: "W-2",
+    payrollCompany: "Acme", payee: "", payeeMemo: "", department: "", location: "", payrollProcessor: "",
+    payType: "Regular", payRate: 20, days: [], totalAmount: 800, totalPaidHours: 40, totalBonusAmount: 0,
+    ...over,
+  };
+}
+
+test("parseCsv handles quotes, embedded commas, and CRLF", () => {
+  const rows = parseCsv('a,b,c\r\n"x,y","he said ""hi""",3\r\n');
+  assert.deepEqual(rows[0], ["a", "b", "c"]);
+  assert.deepEqual(rows[1], ["x,y", 'he said "hi"', "3"]);
+});
+
+test("parseNum: blank→0, signs, currency, junk→null", () => {
+  assert.equal(parseNum(""), 0);
+  assert.equal(parseNum(undefined), 0);
+  assert.equal(parseNum("+2"), 2);
+  assert.equal(parseNum("-50"), -50);
+  assert.equal(parseNum("$1,234.50"), 1234.5);
+  assert.equal(parseNum("8"), 8);
+  assert.equal(parseNum("abc"), null);
+});
+
+test("diffSummary: +2h on a $20/h employee → new total hours & amount", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  const csv = `${formatRoundtripSummaryCsv(employees).trim()}\n`.replace(/,,\n/, ",2,\n"); // set Adjust Hours=2
+  const { changes, headerOk } = diffSummary(parseCsv(csv), employees);
+  assert.ok(headerOk);
+  const c = changes[0];
+  assert.equal(c.status, "changed");
+  assert.equal(c.adjustHours, 2);
+  assert.equal(c.newHours, 42);
+  assert.equal(c.newAmount, 840); // 800 + 2*20
+});
+
+test("diffSummary: flat $ delta, unknown clock, and unchanged row", () => {
+  const employees = [emp({ clockNumber: "100", totalAmount: 800 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    "100,Test Person,40,\"$800.00\",0,-50\n" +   // -$50 → changed
+    "999,Ghost,0,\"$0.00\",0,0\n" +               // unknown clock
+    "100b,Nobody,0,0,0,0\n",                        // unchanged + unknown (no match) — treated unknown
+  );
+  const { changes } = diffSummary(rows, employees);
+  const byClock = Object.fromEntries(changes.map((c) => [c.clockNumber, c]));
+  assert.equal(byClock["100"].status, "changed");
+  assert.equal(byClock["100"].newAmount, 750);
+  assert.equal(byClock["999"].status, "unknown");
+});
+
+test("diffSummary: non-numeric adjust → error row", () => {
+  const employees = [emp({ clockNumber: "100" })];
+  const rows = parseCsv("Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n100,Test,40,800,abc,0\n");
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "error");
+});
+
+test("diffDetailed: overwrite a day's hours → new amount at rate", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, days: [day({ sortDate: "2026-11-02", paidHours: 8, amount: 160 })] })];
+  const rows = parseCsv("Clock #,Employee Name,Date,Hours,Amount\n100,Test Person,2026-11-02,10,\"$160.00\"\n");
+  const { changes, headerOk } = diffDetailed(rows, employees);
+  assert.ok(headerOk);
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].oldHours, 8);
+  assert.equal(changes[0].newHours, 10);
+  assert.equal(changes[0].newAmount, 200); // 10 * 20
+});
+
+test("diffDetailed: unchanged day and unknown date", () => {
+  const employees = [emp({ clockNumber: "100", days: [day({ sortDate: "2026-11-02", paidHours: 8, amount: 160 })] })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Date,Hours,Amount\n" +
+    "100,Test,2026-11-02,8,160\n" +    // unchanged
+    "100,Test,2026-11-09,5,0\n",        // date not in batch → unknown
+  );
+  const { changes } = diffDetailed(rows, employees);
+  const byDate = Object.fromEntries(changes.map((c) => [c.date, c]));
+  assert.equal(byDate["2026-11-02"].status, "unchanged");
+  assert.equal(byDate["2026-11-09"].status, "unknown");
+});
+
+test("formatters round-trip through the parser with the right headers", () => {
+  const s = parseCsv(formatRoundtripSummaryCsv([emp({})]));
+  assert.ok(s[0].map((c) => c.toLowerCase()).includes("adjust hours"));
+  const d = parseCsv(formatRoundtripDetailedCsv([emp({ days: [day({})] })]));
+  assert.ok(d[0].map((c) => c.toLowerCase()).includes("date"));
+});
