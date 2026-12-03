@@ -2,6 +2,7 @@ import type { Express, RequestHandler, Response } from "express";
 import { createServer, type Server } from "http";
 import { z } from "zod";
 import { storage, DuplicateOpenPunchError } from "./storage";
+import { BUILD_INFO } from "./buildInfo";
 import { badRequestFromZod, handleRouteError, mapRouteError, RouteConflictError, PayrollFinalizedError } from "./routeErrors";
 import { db } from "./db";
 import { employeeLocations as employeeLocationsTable } from "@shared/schema";
@@ -656,6 +657,16 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
+  // Deploy fingerprint — PUBLIC and unguarded on purpose (registered before the
+  // cache, auth and password-change middleware) so it can be checked with a
+  // plain GET and no login. Returns the commit the server was BUILT from and
+  // when the process STARTED, so a "did the backend actually redeploy?" question
+  // is a 2-second check instead of inferred from behavior. Exposes no secrets.
+  app.get("/api/version", (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json(BUILD_INFO);
+  });
+
   // Keep the server read cache fresh automatically: any successful mutation
   // (POST/PUT/PATCH/DELETE) clears the request cache before its response
   // flushes, so reads never serve stale data. Mutation routes do NOT need to
