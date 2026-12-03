@@ -12,6 +12,7 @@ import {
   getEmailServiceStatus,
   sendPasswordResetEmail,
 } from "../../services/email";
+import { getSmsServiceStatus } from "../../services/sms";
 import {
   consumeResetToken,
   createResetTokenForUser,
@@ -397,6 +398,15 @@ export async function setupAuth(app: Express) {
 
   app.get("/api/auth/email-status", (_req, res) => {
     const status = getEmailServiceStatus();
+    res.json({
+      configured: status.configured,
+      provider: status.provider,
+      reason: status.reason,
+    });
+  });
+
+  app.get("/api/auth/sms-status", (_req, res) => {
+    const status = getSmsServiceStatus();
     res.json({
       configured: status.configured,
       provider: status.provider,
