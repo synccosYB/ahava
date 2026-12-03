@@ -441,6 +441,32 @@ export const userEmploymentProfiles = pgTable("user_employment_profiles", {
   // Free-text memo for the 1099 payee, surfaced on the payroll report sent to
   // the paying companies (e.g. a check memo / note).
   payeeMemo: varchar("payee_memo", { length: 500 }),
+  // --- Split pay (Yenty Klein case) -----------------------------------------
+  // Cap this employee's own (W-2) check at a fixed number of hours PER WORKWEEK
+  // and route every hour above the cap to a SEPARATE overflow payee, paid at the
+  // employee's regular rate STRAIGHT-TIME (never a 1.5x/2x overtime multiplier).
+  // Applied automatically when a payroll batch's payout lines are built, as a
+  // second standalone line attributed to the overflow payee. Default off, so
+  // existing employees are unaffected.
+  splitPayEnabled: boolean("split_pay_enabled").default(false).notNull(),
+  // Hours per workweek kept on the employee's own check before overflow begins
+  // (e.g. 16). Null when split pay is off. The workweek boundary is the same
+  // workweekStartDay the overtime engine uses.
+  splitPayWeeklyCapHours: real("split_pay_weekly_cap_hours"),
+  // Where the overflow hours are paid: "company" (a 1099 business/LLC, name +
+  // optional Tax ID) or "employee" (another person's name — still a separate
+  // standalone payout line, NOT merged into that person's own check/OT math).
+  splitPayOverflowType: varchar("split_pay_overflow_type", { length: 20 }),
+  // The name printed on the overflow payout line (the company/LLC name, or the
+  // other person's name). Required when split pay is on.
+  splitPayOverflowPayeeName: varchar("split_pay_overflow_payee_name", { length: 200 }),
+  // Optional Tax ID for a 1099 company overflow payee.
+  splitPayOverflowPayeeTaxId: varchar("split_pay_overflow_payee_tax_id", { length: 40 }),
+  // When overflow goes to another employee, the referenced user (for name lookup
+  // and reporting). The overflow is still paid as its own straight-time line.
+  splitPayOverflowEmployeeId: varchar("split_pay_overflow_employee_id").references(() => users.id),
+  // Optional memo surfaced on the overflow line in the payroll report.
+  splitPayOverflowMemo: varchar("split_pay_overflow_memo", { length: 500 }),
   hireDate: date("hire_date"),
   terminationDate: date("termination_date"),
   createdAt: timestamp("created_at").defaultNow(),
