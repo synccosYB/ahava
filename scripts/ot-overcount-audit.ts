@@ -95,7 +95,8 @@ async function main() {
   for (const u of active) {
     try {
       const policy = await resolvePayCalcPolicy(u);
-      const ts = await buildEmployeeTimesheet(u, start, end);
+      // persistLedger:false keeps this a pure read — no ledger write-through.
+      const ts = await buildEmployeeTimesheet(u, start, end, new Date(), { persistLedger: false });
       const schedules = await storage.getEmployeeSchedules(u.id);
       const scheduledDays = schedules.filter((s) => s.isActive).map((s) => s.dayOfWeek);
 

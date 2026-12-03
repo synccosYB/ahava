@@ -182,6 +182,7 @@ export async function buildEmployeeTimesheet(
   startDate: string,
   endDate: string,
   now: Date = new Date(),
+  opts?: { persistLedger?: boolean },
 ): Promise<TimesheetResult> {
   const punches = await storage.getAttendanceRecords(employee.id, startDate, endDate);
   const allTimeOff = await storage.getTimeOffRequestsByUser(employee.id);
@@ -230,7 +231,7 @@ export async function buildEmployeeTimesheet(
   let ledgerSkipped = rangeDays > LEDGER_RANGE_MAX_DAYS;
   if (!ledgerSkipped) {
     try {
-      ledgerDays = await getLedgerForEmployee(employee, startDate, endDate, now);
+      ledgerDays = await getLedgerForEmployee(employee, startDate, endDate, now, { persist: opts?.persistLedger !== false });
     } catch (err) {
       console.error(
         `[timesheet] ledger build failed for employee ${employee.id} ${startDate}..${endDate}; falling back to per-day computation:`,
