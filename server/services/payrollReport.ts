@@ -32,6 +32,8 @@ export type PayrollReportDay = {
   amount: number;
   payType: string;
   department: string;
+  location: string;
+  payrollProcessor: string;
   paidHours: number;
   payRate: number;      // frozen hourly rate used to pay this day (0 when unknown)
   dateWorked: string;   // "Mon, 11/02/2026"
@@ -52,6 +54,8 @@ export type PayrollReportEmployee = {
   payee: string;
   payeeMemo: string;
   department: string;
+  location: string;
+  payrollProcessor: string;
   payType: string;
   payRate: number;      // employee's hourly pay rate (0 when unknown / not hourly)
   days: PayrollReportDay[];
@@ -90,6 +94,73 @@ export function formatSummaryCsv(
   return csv;
 }
 
+/**
+ * Format report employees as the DETAILED CSV (a line per worked day plus a
+ * per-employee "Paid Totals" line) — the same layout as the "Export · Detailed"
+ * download, reused so split/custom exports stay identical to the standard one.
+ */
+export function formatDetailedCsv(
+  employees: PayrollReportEmployee[],
+  periodLabel: string,
+  title?: string,
+): string {
+  const escapeCSV = (val: string): string => `"${String(val).replace(/"/g, '""')}"`;
+  const money = (val: number): string => {
+    const parts = val.toFixed(2).split(".");
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return `"$${parts.join(".")}"`;
+  };
+  const rate = (val: number): string => (!val || val <= 0 ? "" : money(val));
+  const hours = (val: number): string => val.toFixed(2);
+
+  let csv = title ? `${title}\n` : "";
+  csv += `Pay Period: ${periodLabel}\n`;
+  csv += "Employee Name,Tax Classification,Payroll Company,Payee,Memo,Pay Rate,Amount,Pay Type,Department,Paid Hours,Date Worked,Corrected,Bonus Amount,Bonus Description\n";
+  for (const e of employees) {
+    for (const d of e.days) {
+      const bonusCell = d.bonusAmount > 0 ? money(d.bonusAmount) : "";
+      const descCell = d.bonusDescriptions.length > 0 ? escapeCSV(d.bonusDescriptions.join("; ")) : "";
+      csv += `${escapeCSV(d.employeeName)},${escapeCSV(d.taxClassification)},${escapeCSV(d.payrollCompany)},${escapeCSV(d.payee)},${escapeCSV(d.payeeMemo)},${rate(d.payRate)},${money(d.amount)},${escapeCSV(d.payType)},${escapeCSV(d.department)},${hours(d.paidHours)},${escapeCSV(d.dateWorked)},${d.wasCorrected ? "Yes" : ""},${bonusCell},${descCell}\n`;
+    }
+    const totalBonusCell = e.totalBonusAmount > 0 ? money(e.totalBonusAmount) : "";
+    csv += `${escapeCSV(e.employeeName + " - Paid Totals")},${escapeCSV(e.taxClassification)},${escapeCSV(e.payrollCompany)},${escapeCSV(e.payee)},${escapeCSV(e.payeeMemo)},${rate(e.payRate)},${money(e.totalAmount)},,,${hours(e.totalPaidHours)},,,${totalBonusCell},\n`;
+  }
+  return csv;
+}
+
+/** Report split dimensions an admin can group a custom export by. */
+export type ReportSplitDimension = "location" | "taxClass" | "payrollCompany" | "processor";
+
+const SPLIT_VALUE: Record<ReportSplitDimension, (e: PayrollReportEmployee) => string> = {
+  location: (e) => e.location || "No location",
+  taxClass: (e) => e.taxClassification || "No tax class",
+  payrollCompany: (e) => e.payrollCompany || "No payroll company",
+  processor: (e) => e.payrollProcessor || "No processor",
+};
+
+/**
+ * Group report employees by the chosen split dimensions (combinable). Returns
+ * one group per distinct combination, each with a human label for the filename/
+ * title. An empty `splitBy` yields a single "All" group (no split).
+ */
+export function splitReportEmployees(
+  employees: PayrollReportEmployee[],
+  splitBy: ReportSplitDimension[],
+): Array<{ label: string; key: string; employees: PayrollReportEmployee[] }> {
+  if (!splitBy.length) return [{ label: "All", key: "all", employees }];
+  const groups = new Map<string, { label: string; employees: PayrollReportEmployee[] }>();
+  for (const e of employees) {
+    const parts = splitBy.map((dim) => SPLIT_VALUE[dim](e));
+    const key = parts.join(" · ");
+    const g = groups.get(key);
+    if (g) g.employees.push(e);
+    else groups.set(key, { label: key, employees: [e] });
+  }
+  return Array.from(groups.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([key, g]) => ({ label: g.label, key, employees: g.employees }));
+}
+
 function formatDateWorked(dateStr: string): string {
   const [y, m, d] = dateStr.split("-").map((p) => parseInt(p, 10));
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -122,6 +193,8 @@ export async function buildPayrollReport(
   const userMap = new Map(allUsers.map((u) => [u.id, u]));
   const allDepartments = await storage.getAllDepartments();
   const deptMap = new Map(allDepartments.map((d) => [d.id, d.name]));
+  const allLocations = await storage.getAllLocations();
+  const locMap = new Map(allLocations.map((l) => [l.id, l.name]));
 
   const profileCache = new Map<string, Awaited<ReturnType<typeof storage.getEmploymentProfile>> | null>();
   const scheduleCache = new Map<string, Awaited<ReturnType<typeof storage.getEmployeeSchedules>>>();
@@ -169,7 +242,9 @@ export async function buildPayrollReport(
     const user = userMap.get(r.employeeId);
     const employeeName = user ? `${user.firstName || ""} ${user.lastName || ""}`.trim() : "Unknown";
     const department = user?.departmentId ? (deptMap.get(user.departmentId) || "") : "";
+    const location = user?.locationId ? (locMap.get(user.locationId) || "") : "";
     const profile = await getProfile(r.employeeId);
+    const payrollProcessor = profile?.payrollProcessor || "";
     const schedules = await getSchedules(r.employeeId);
     const payrollCompany = await getPayrollCompanyName(r, profile);
 
@@ -247,6 +322,8 @@ export async function buildPayrollReport(
         amount,
         payType: rowPayType,
         department,
+        location,
+        payrollProcessor,
         paidHours: totalHours,
         payRate: hourlyRate,
         dateWorked: formatDateWorked(r.workDate),
@@ -276,6 +353,8 @@ export async function buildPayrollReport(
       payee: first.payee,
       payeeMemo: first.payeeMemo,
       department: first.department,
+      location: first.location,
+      payrollProcessor: first.payrollProcessor,
       payType: distinctTypes.join(" / "),
       // Employee-level rate: the highest rate seen across the days (most
       // employees have one rate; if a rate changed mid-period the higher one is

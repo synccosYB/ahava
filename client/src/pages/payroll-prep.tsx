@@ -6,6 +6,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
@@ -45,6 +46,13 @@ type EnrichedPayrollExport = PayrollExport & {
 type EnrichedBatchRecord = PayrollBatchRecord & { employeeName: string };
 
 type ReportFormat = "detailed" | "summary";
+type SplitDimension = "location" | "taxClass" | "payrollCompany" | "processor";
+const SPLIT_OPTIONS: { key: SplitDimension; label: string }[] = [
+  { key: "location", label: "Location" },
+  { key: "taxClass", label: "Tax classification (W-2 / 1099)" },
+  { key: "payrollCompany", label: "Payroll company" },
+  { key: "processor", label: "Payroll processor" },
+];
 
 // One employee's rolled-up totals (the summary "report" = one line per employee).
 type SummaryEmployee = {
@@ -103,6 +111,12 @@ export default function PayrollPrepPage() {
   const [checkingDriftId, setCheckingDriftId] = useState<string | null>(null);
   const [autoCheckingIds, setAutoCheckingIds] = useState<Set<string>>(new Set());
   const [driftReviewId, setDriftReviewId] = useState<string | null>(null);
+  // Custom / split export dialog state.
+  const [customBatchId, setCustomBatchId] = useState<string | null>(null);
+  const [customFormat, setCustomFormat] = useState<ReportFormat>("summary");
+  const [customSplits, setCustomSplits] = useState<Set<SplitDimension>>(new Set());
+  const [customPreview, setCustomPreview] = useState(true);
+  const [customBusy, setCustomBusy] = useState(false);
   const [form, setForm] = useState({
     periodStart: "",
     periodEnd: "",
@@ -305,6 +319,44 @@ export default function PayrollPrepPage() {
       });
     } finally {
       setExportingId(null);
+    }
+  };
+
+  // Custom / split export: generate one CSV file per selected split group and
+  // download each. Preview (default) downloads without changing batch status.
+  const doCustomExport = async () => {
+    if (!customBatchId) return;
+    const batch = batches.find((b) => b.id === customBatchId);
+    setCustomBusy(true);
+    try {
+      const res = await apiRequest("POST", `/api/payroll/exports/${customBatchId}/custom-report`, {
+        format: customFormat,
+        splitBy: Array.from(customSplits),
+        preview: customPreview,
+      });
+      const data = (await res.json()) as { files: Array<{ filename: string; content: string }> };
+      (data.files ?? []).forEach((f, i) => {
+        setTimeout(() => {
+          const blob = new Blob([f.content], { type: "text/csv" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = f.filename;
+          a.click();
+          URL.revokeObjectURL(url);
+        }, i * 300);
+      });
+      if (!customPreview) queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
+      toast({
+        title: `${data.files?.length ?? 0} report file(s) downloaded`,
+        description: customPreview ? "Draft — batch status unchanged." : `Batch ${batch?.startDate} marked exported.`,
+      });
+      setCustomBatchId(null);
+    } catch (err) {
+      const detail = isApiError(err) ? (err.payload as { message?: string })?.message || err.message : undefined;
+      toast({ title: "Custom export failed", description: detail, variant: "destructive" });
+    } finally {
+      setCustomBusy(false);
     }
   };
 
@@ -549,6 +601,13 @@ export default function PayrollPrepPage() {
                               <DropdownMenuItem onClick={() => doExport(batch.id, "detailed", true)} data-testid={`menu-draft-detailed-${batch.id}`}>
                                 Download draft — Detailed <span className="ml-1 text-xs text-muted-foreground">(no status change)</span>
                               </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onClick={() => { setCustomBatchId(batch.id); setCustomFormat("summary"); setCustomSplits(new Set()); setCustomPreview(true); }}
+                                data-testid={`menu-custom-export-${batch.id}`}
+                              >
+                                Custom export… <span className="ml-1 text-xs text-muted-foreground">(split / choose)</span>
+                              </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
                         )}
@@ -628,6 +687,73 @@ export default function PayrollPrepPage() {
       </AlertDialog>
 
       <PunctualityBonusReview />
+
+      {/* Custom / split export dialog */}
+      <Dialog open={!!customBatchId} onOpenChange={(open) => !open && setCustomBatchId(null)}>
+        <DialogContent data-testid="dialog-custom-export">
+          <DialogHeader>
+            <DialogTitle>Custom export</DialogTitle>
+            <DialogDescription>
+              Choose the format and how to split the report. Each split group downloads as its own CSV file.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <Label className="text-sm font-medium">Format</Label>
+              <div className="flex gap-2">
+                <Button
+                  variant={customFormat === "summary" ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setCustomFormat("summary")}
+                  data-testid="button-custom-format-summary"
+                >
+                  Report (totals)
+                </Button>
+                <Button
+                  variant={customFormat === "detailed" ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setCustomFormat("detailed")}
+                  data-testid="button-custom-format-detailed"
+                >
+                  Detailed (daily)
+                </Button>
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label className="text-sm font-medium">Split into separate files by</Label>
+              <p className="text-xs text-muted-foreground">Pick none for one combined file, or combine several (e.g. company + location).</p>
+              <div className="space-y-2">
+                {SPLIT_OPTIONS.map((opt) => (
+                  <label key={opt.key} className="flex items-center gap-2 text-sm cursor-pointer" data-testid={`check-split-${opt.key}`}>
+                    <Checkbox
+                      checked={customSplits.has(opt.key)}
+                      onCheckedChange={(v) => {
+                        setCustomSplits((prev) => {
+                          const next = new Set(prev);
+                          if (v) next.add(opt.key); else next.delete(opt.key);
+                          return next;
+                        });
+                      }}
+                    />
+                    {opt.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-sm cursor-pointer" data-testid="check-custom-preview">
+              <Checkbox checked={customPreview} onCheckedChange={(v) => setCustomPreview(!!v)} />
+              Draft only — don't mark the batch exported
+            </label>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCustomBatchId(null)} data-testid="button-custom-cancel">Cancel</Button>
+            <Button onClick={doCustomExport} disabled={customBusy} data-testid="button-custom-download">
+              {customBusy ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Download className="h-4 w-4 mr-1" />}
+              Download
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={!!detailBatchId} onOpenChange={(open) => !open && setDetailBatchId(null)}>
         <DialogContent className="max-w-5xl max-h-[85vh] overflow-y-auto" data-testid="dialog-batch-detail">
