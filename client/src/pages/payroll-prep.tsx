@@ -269,15 +269,17 @@ export default function PayrollPrepPage() {
     doExport(id, format);
   };
 
-  const doExport = async (id: string, format: ReportFormat) => {
+  // `preview` downloads the CSV WITHOUT marking the batch exported (a draft the
+  // admin can review or round-trip edit). The finalizing export marks it exported.
+  const doExport = async (id: string, format: ReportFormat, preview = false) => {
     setReExportWarning(null);
     setExportingId(id);
     const batch = batches.find((b) => b.id === id);
     const endpoint = format === "summary" ? "export-csv-summary" : "export-csv";
-    const fileTag = format === "summary" ? "summary_" : "";
+    const fileTag = `${preview ? "draft_" : ""}${format === "summary" ? "summary_" : ""}`;
 
     try {
-      const response = await apiRequest("POST", `/api/payroll/exports/${id}/${endpoint}`);
+      const response = await apiRequest("POST", `/api/payroll/exports/${id}/${endpoint}${preview ? "?preview=1" : ""}`);
       const csvText = await response.text();
       const blob = new Blob([csvText], { type: "text/csv" });
       const url = URL.createObjectURL(blob);
@@ -287,10 +289,20 @@ export default function PayrollPrepPage() {
       a.click();
       URL.revokeObjectURL(url);
 
-      queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
-      toast({ title: format === "summary" ? "Summary report exported" : "Detailed report exported" });
-    } catch {
-      toast({ title: "Export failed", description: "Unable to generate payroll CSV. Please try again.", variant: "destructive" });
+      if (!preview) queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
+      toast({
+        title: preview
+          ? "Draft downloaded (not marked exported)"
+          : format === "summary" ? "Summary report exported" : "Detailed report exported",
+      });
+    } catch (err) {
+      // Surface the server's real reason instead of a generic message.
+      const detail = isApiError(err) ? (err.payload as { message?: string })?.message || err.message : undefined;
+      toast({
+        title: "Export failed",
+        description: detail || "Unable to generate payroll CSV. Please try again.",
+        variant: "destructive",
+      });
     } finally {
       setExportingId(null);
     }
@@ -529,6 +541,13 @@ export default function PayrollPrepPage() {
                               </DropdownMenuItem>
                               <DropdownMenuItem onClick={() => exportBatch(batch.id, "detailed")} data-testid={`menu-export-detailed-${batch.id}`}>
                                 Detailed report <span className="ml-1 text-xs text-muted-foreground">(daily)</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem onClick={() => doExport(batch.id, "summary", true)} data-testid={`menu-draft-report-${batch.id}`}>
+                                Download draft — Report <span className="ml-1 text-xs text-muted-foreground">(no status change)</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => doExport(batch.id, "detailed", true)} data-testid={`menu-draft-detailed-${batch.id}`}>
+                                Download draft — Detailed <span className="ml-1 text-xs text-muted-foreground">(no status change)</span>
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>

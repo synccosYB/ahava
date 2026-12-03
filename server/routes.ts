@@ -12143,10 +12143,17 @@ export async function registerRoutes(
 
   app.post("/api/payroll/exports/:id/export-csv", requireAuth, requirePermission("payroll.export"), async (req: any, res) => {
     try {
+      // Preview/draft mode: generate and return the CSV WITHOUT marking the batch
+      // exported or writing any audit/ledger side effects. Lets an admin download
+      // a report to review (or round-trip edit) without it counting as sent/
+      // exported. Also a safe fallback: it skips exactly the post-CSV write steps
+      // that can fail, so a draft download works even if the finalizing export hits
+      // a secondary-write error.
+      const preview = req.query.preview === "1" || req.query.preview === "true";
       const exp = await storage.getPayrollExport(String(req.params.id));
       if (!exp) return res.status(404).json({ message: "Payroll export not found" });
 
-      if (exp.status === "locked") {
+      if (!preview && exp.status === "locked") {
         return res.status(400).json({ message: "Cannot export a locked payroll batch. Reopen it first." });
       }
 
@@ -12392,6 +12399,17 @@ export async function registerRoutes(
         csv += `${escapeCSV(empName + " - Paid Totals")},${escapeCSV(taxClass)},${escapeCSV(payrollCompany)},${escapeCSV(payee)},${escapeCSV(payeeMemo)},${formatRate(empRate)},${formatAmountCurrency(totalAmount)},,,${formatHoursVal(totalPaidHours)},,,${totalBonusCell},\n`;
       }
 
+      if (reexportWarning) {
+        res.setHeader("X-Payroll-Overlap-Warning", reexportWarning);
+      }
+
+      // Preview/draft: return the CSV now, change nothing.
+      if (preview) {
+        res.setHeader("Content-Type", "text/csv");
+        res.setHeader("Content-Disposition", `attachment; filename="payroll_draft_${exp.startDate}_to_${exp.endDate}.csv"`);
+        return res.send(csv);
+      }
+
       const adminUser = req.authUser as User;
       await storage.updatePayrollExport(exp.id, {
         status: "exported",
@@ -12399,38 +12417,42 @@ export async function registerRoutes(
         exportedBy: adminUser.id,
       });
 
-      if (reexportWarning) {
-        res.setHeader("X-Payroll-Overlap-Warning", reexportWarning);
+      // Audit + ledger are best-effort: the CSV is the deliverable, so a failure
+      // writing a secondary record must never deny the export (that was the cause
+      // of the "Export failed" 500 — a post-CSV write throwing after the file was
+      // already built). Log and continue.
+      try {
+        const auditCtx = getAuditContext(req);
+        await writeAuditLog({
+          actorUserId: adminUser.id,
+          targetType: "payroll_export",
+          targetId: exp.id,
+          action: "payroll_export.exported",
+          newValue: { status: "exported", employeeCount: employeeRecords.size },
+          ...auditCtx,
+        });
+
+        const ledgerCtx = getLedgerContext(req);
+        await Promise.all(
+          Array.from(employeeRecords.keys()).map((employeeId) =>
+            writeLedgerEntry({
+              category: "payroll",
+              eventType: "payroll_exported",
+              employeeId,
+              actorUserId: adminUser.id,
+              entityType: "payroll_export",
+              entityId: exp.id,
+              beforeValue: null,
+              afterValue: { status: "exported" },
+              context: { startDate: exp.startDate, endDate: exp.endDate },
+              source: "admin",
+              ...ledgerCtx,
+            }),
+          ),
+        );
+      } catch (sideErr) {
+        console.warn("Payroll export side-effect (audit/ledger) failed; CSV still returned:", sideErr);
       }
-
-      const auditCtx = getAuditContext(req);
-      await writeAuditLog({
-        actorUserId: adminUser.id,
-        targetType: "payroll_export",
-        targetId: exp.id,
-        action: "payroll_export.exported",
-        newValue: { status: "exported", employeeCount: employeeRecords.size },
-        ...auditCtx,
-      });
-
-      const ledgerCtx = getLedgerContext(req);
-      await Promise.all(
-        Array.from(employeeRecords.keys()).map((employeeId) =>
-          writeLedgerEntry({
-            category: "payroll",
-            eventType: "payroll_exported",
-            employeeId,
-            actorUserId: adminUser.id,
-            entityType: "payroll_export",
-            entityId: exp.id,
-            beforeValue: null,
-            afterValue: { status: "exported" },
-            context: { startDate: exp.startDate, endDate: exp.endDate },
-            source: "admin",
-            ...ledgerCtx,
-          }),
-        ),
-      );
 
       res.setHeader("Content-Type", "text/csv");
       res.setHeader("Content-Disposition", `attachment; filename="payroll_${exp.startDate}_to_${exp.endDate}.csv"`);
@@ -12467,9 +12489,10 @@ export async function registerRoutes(
   // a first-class payroll handoff.
   app.post("/api/payroll/exports/:id/export-csv-summary", requireAuth, requirePermission("payroll.export"), async (req: any, res) => {
     try {
+      const preview = req.query.preview === "1" || req.query.preview === "true";
       const exp = await storage.getPayrollExport(String(req.params.id));
       if (!exp) return res.status(404).json({ message: "Payroll export not found" });
-      if (exp.status === "locked") {
+      if (!preview && exp.status === "locked") {
         return res.status(400).json({ message: "Cannot export a locked payroll batch. Reopen it first." });
       }
 
@@ -12504,37 +12527,50 @@ export async function registerRoutes(
         res.setHeader("X-Payroll-Overlap-Warning", `Warning: Re-exporting data that overlaps with ${previousExports.length} previous export(s)`);
       }
 
+      // Preview/draft: return the CSV now, change nothing (no status/audit/ledger).
+      if (preview) {
+        res.setHeader("Content-Type", "text/csv");
+        res.setHeader("Content-Disposition", `attachment; filename="payroll_summary_draft_${exp.startDate}_to_${exp.endDate}.csv"`);
+        return res.send(csv);
+      }
+
       const adminUser = req.authUser as User;
       await storage.updatePayrollExport(exp.id, { status: "exported", exportedAt: new Date(), exportedBy: adminUser.id });
 
-      const auditCtx = getAuditContext(req);
-      await writeAuditLog({
-        actorUserId: adminUser.id,
-        targetType: "payroll_export",
-        targetId: exp.id,
-        action: "payroll_export.exported",
-        newValue: { status: "exported", employeeCount: report.employees.length, format: "summary" },
-        ...auditCtx,
-      });
+      // Best-effort audit + ledger: the CSV is the deliverable, so a secondary-write
+      // failure must never deny the export (the "Export failed" 500 cause).
+      try {
+        const auditCtx = getAuditContext(req);
+        await writeAuditLog({
+          actorUserId: adminUser.id,
+          targetType: "payroll_export",
+          targetId: exp.id,
+          action: "payroll_export.exported",
+          newValue: { status: "exported", employeeCount: report.employees.length, format: "summary" },
+          ...auditCtx,
+        });
 
-      const ledgerCtx = getLedgerContext(req);
-      await Promise.all(
-        report.employees.map((e) =>
-          writeLedgerEntry({
-            category: "payroll",
-            eventType: "payroll_exported",
-            employeeId: e.employeeId,
-            actorUserId: adminUser.id,
-            entityType: "payroll_export",
-            entityId: exp.id,
-            beforeValue: null,
-            afterValue: { status: "exported" },
-            context: { startDate: exp.startDate, endDate: exp.endDate, format: "summary" },
-            source: "admin",
-            ...ledgerCtx,
-          }),
-        ),
-      );
+        const ledgerCtx = getLedgerContext(req);
+        await Promise.all(
+          report.employees.map((e) =>
+            writeLedgerEntry({
+              category: "payroll",
+              eventType: "payroll_exported",
+              employeeId: e.employeeId,
+              actorUserId: adminUser.id,
+              entityType: "payroll_export",
+              entityId: exp.id,
+              beforeValue: null,
+              afterValue: { status: "exported" },
+              context: { startDate: exp.startDate, endDate: exp.endDate, format: "summary" },
+              source: "admin",
+              ...ledgerCtx,
+            }),
+          ),
+        );
+      } catch (sideErr) {
+        console.warn("Payroll summary export side-effect (audit/ledger) failed; CSV still returned:", sideErr);
+      }
 
       res.setHeader("Content-Type", "text/csv");
       res.setHeader("Content-Disposition", `attachment; filename="payroll_summary_${exp.startDate}_to_${exp.endDate}.csv"`);
