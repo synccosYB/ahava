@@ -3044,6 +3044,13 @@ function EmployeeProfile({
     payeeZip: "",
     payeeTaxId: "",
     payeeMemo: "",
+    // Split pay (Yenty Klein case).
+    splitPayEnabled: false,
+    splitPayWeeklyCapHours: "16",
+    splitPayOverflowType: "company",
+    splitPayOverflowPayeeName: "",
+    splitPayOverflowPayeeTaxId: "",
+    splitPayOverflowMemo: "",
   });
 
   const openPayDialog = () => {
@@ -3063,6 +3070,12 @@ function EmployeeProfile({
       payeeZip: profile?.payeeZip || "",
       payeeTaxId: profile?.payeeTaxId || "",
       payeeMemo: profile?.payeeMemo || "",
+      splitPayEnabled: !!profile?.splitPayEnabled,
+      splitPayWeeklyCapHours: profile?.splitPayWeeklyCapHours != null ? String(profile.splitPayWeeklyCapHours) : "16",
+      splitPayOverflowType: profile?.splitPayOverflowType || "company",
+      splitPayOverflowPayeeName: profile?.splitPayOverflowPayeeName || "",
+      splitPayOverflowPayeeTaxId: profile?.splitPayOverflowPayeeTaxId || "",
+      splitPayOverflowMemo: profile?.splitPayOverflowMemo || "",
     });
     setEditPayOpen(true);
   };
@@ -3076,6 +3089,10 @@ function EmployeeProfile({
     (payForm.payType === "hourly" && payRatePositive(payForm.hourlyRate)) ||
     (payForm.payType === "daily" && payRatePositive(payForm.dailySalary)) ||
     (payForm.payType === "salary" && payRatePositive(payForm.weeklySalary));
+  // Split pay: when on, needs a positive weekly cap and an overflow payee name.
+  const splitPayValid =
+    !payForm.splitPayEnabled ||
+    (payRatePositive(payForm.splitPayWeeklyCapHours) && payForm.splitPayOverflowPayeeName.trim().length > 0);
 
   const payMutation = useMutation({
     mutationFn: async () => {
@@ -3098,6 +3115,19 @@ function EmployeeProfile({
         body.payeeZip = payForm.payeeZip.trim() || null;
         body.payeeTaxId = payForm.payeeTaxId.trim() || null;
         body.payeeMemo = payForm.payeeMemo.trim() || null;
+      }
+      // Split pay (Yenty Klein case): cap the W-2 check at N hours/week and route
+      // the overflow to a separate payee at the regular rate, straight-time.
+      body.splitPayEnabled = payForm.splitPayEnabled;
+      if (payForm.splitPayEnabled) {
+        body.splitPayWeeklyCapHours = parseFloat(payForm.splitPayWeeklyCapHours);
+        body.splitPayOverflowType = payForm.splitPayOverflowType;
+        body.splitPayOverflowPayeeName = payForm.splitPayOverflowPayeeName.trim() || null;
+        body.splitPayOverflowPayeeTaxId = payForm.splitPayOverflowPayeeTaxId.trim() || null;
+        body.splitPayOverflowMemo = payForm.splitPayOverflowMemo.trim() || null;
+      } else {
+        // Keep the stored config but ensure it's inert when disabled.
+        body.splitPayWeeklyCapHours = null;
       }
       await apiRequest("PATCH", `/api/employment-profiles/${userId}`, body);
     },
@@ -4201,6 +4231,81 @@ function EmployeeProfile({
                     <Input value={payForm.payeeMemo} onChange={(e) => setPayForm((f) => ({ ...f, payeeMemo: e.target.value }))} placeholder="Memo (optional) — shown on the payroll report" data-testid="input-pay-payee-memo" />
                   </div>
                 )}
+                {/* Split pay (Yenty Klein case): cap the W-2 check at N hours/week;
+                    the rest is paid to a separate payee at the regular rate,
+                    straight-time (no overtime). */}
+                <div className="space-y-3 rounded-md border p-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <Label>Split pay (cap W-2, route the rest)</Label>
+                      <p className="text-xs text-muted-foreground">
+                        Keep the first N hours each week on this person's own check; pay
+                        everything above that to a separate payee at the regular rate
+                        (straight-time, no overtime).
+                      </p>
+                    </div>
+                    <Switch
+                      checked={payForm.splitPayEnabled}
+                      onCheckedChange={(v) => setPayForm((f) => ({ ...f, splitPayEnabled: v }))}
+                      data-testid="switch-split-pay"
+                    />
+                  </div>
+                  {payForm.splitPayEnabled && (
+                    <div className="space-y-2">
+                      <div className="space-y-1">
+                        <Label>Hours per week on the W-2 check</Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.5"
+                          value={payForm.splitPayWeeklyCapHours}
+                          onChange={(e) => setPayForm((f) => ({ ...f, splitPayWeeklyCapHours: e.target.value }))}
+                          placeholder="16"
+                          data-testid="input-split-cap-hours"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label>Overflow goes to</Label>
+                        <Select
+                          value={payForm.splitPayOverflowType}
+                          onValueChange={(v) => setPayForm((f) => ({ ...f, splitPayOverflowType: v }))}
+                        >
+                          <SelectTrigger data-testid="select-split-overflow-type">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="company">A company / LLC (1099)</SelectItem>
+                            <SelectItem value="employee">Another person</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <Input
+                        value={payForm.splitPayOverflowPayeeName}
+                        onChange={(e) => setPayForm((f) => ({ ...f, splitPayOverflowPayeeName: e.target.value }))}
+                        placeholder={payForm.splitPayOverflowType === "company" ? "Company / LLC name *" : "Person's name *"}
+                        data-testid="input-split-overflow-name"
+                      />
+                      {payForm.splitPayOverflowType === "company" && (
+                        <Input
+                          value={payForm.splitPayOverflowPayeeTaxId}
+                          onChange={(e) => setPayForm((f) => ({ ...f, splitPayOverflowPayeeTaxId: e.target.value }))}
+                          placeholder="Tax ID (optional)"
+                          data-testid="input-split-overflow-tax-id"
+                        />
+                      )}
+                      <Input
+                        value={payForm.splitPayOverflowMemo}
+                        onChange={(e) => setPayForm((f) => ({ ...f, splitPayOverflowMemo: e.target.value }))}
+                        placeholder="Memo (optional) — shown on the overflow line"
+                        data-testid="input-split-overflow-memo"
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        The overflow shows as its own line under this payee on the payroll
+                        report — straight-time at the employee's regular rate.
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
               <DialogFooter>
                 <Button
@@ -4212,7 +4317,7 @@ function EmployeeProfile({
                 </Button>
                 <Button
                   onClick={() => payMutation.mutate()}
-                  disabled={!payRateValid || payMutation.isPending}
+                  disabled={!payRateValid || !splitPayValid || payMutation.isPending}
                   data-testid="button-save-pay-setup"
                 >
                   {payMutation.isPending ? "Saving…" : "Save"}

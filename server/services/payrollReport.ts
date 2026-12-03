@@ -211,25 +211,41 @@ export async function buildPayrollReport(
     const recCorrected = !!(r.punchLogId && correctedPunchLogIds.has(r.punchLogId));
     const trimmedBonusDesc = (r.bonusDescription || "").trim();
 
-    if (!employeeDays.has(r.employeeId)) employeeDays.set(r.employeeId, new Map());
-    const empDays = employeeDays.get(r.employeeId)!;
+    // Split pay (Yenty Klein case): an overflow row is paid to a SEPARATE payee,
+    // so it must render as its own payout entity — not folded into the employee's
+    // own line. Group it under a synthetic key and take its identity (name, payee,
+    // tax, memo) from the frozen overflow-payee snapshot on the row. The paying
+    // company stays the same. Overflow is always straight-time (no OT), so its
+    // pay type is labeled distinctly.
+    const isOverflow = !!r.isSplitOverflow;
+    const groupKey = isOverflow ? `${r.employeeId}::overflow` : r.employeeId;
+    const rowEmployeeName = isOverflow
+      ? (r.overflowPayeeName || `${employeeName} (overflow)`)
+      : employeeName;
+    const rowTaxClassification = isOverflow ? "1099" : (profile?.taxClassification || "W-2");
+    const rowPayee = isOverflow ? (r.overflowPayeeName || "") : (profile?.payeeName || "");
+    const rowPayeeMemo = isOverflow ? (r.overflowPayeeMemo || "") : (profile?.payeeMemo || "");
+    const rowPayType = isOverflow ? "Overflow" : payType;
+
+    if (!employeeDays.has(groupKey)) employeeDays.set(groupKey, new Map());
+    const empDays = employeeDays.get(groupKey)!;
     const existing = empDays.get(r.workDate);
     if (existing) {
       existing.amount += amount;
       existing.paidHours += totalHours;
       existing.bonusAmount += bonusAmount;
       if (trimmedBonusDesc) existing.bonusDescriptions.push(trimmedBonusDesc);
-      if (payType === "Holiday") existing.payType = "Holiday";
+      if (rowPayType === "Holiday") existing.payType = "Holiday";
       if (recCorrected) existing.wasCorrected = true;
     } else {
       empDays.set(r.workDate, {
-        employeeName,
-        taxClassification: profile?.taxClassification || "W-2",
+        employeeName: rowEmployeeName,
+        taxClassification: rowTaxClassification,
         payrollCompany,
-        payee: profile?.payeeName || "",
-        payeeMemo: profile?.payeeMemo || "",
+        payee: rowPayee,
+        payeeMemo: rowPayeeMemo,
         amount,
-        payType,
+        payType: rowPayType,
         department,
         paidHours: totalHours,
         payRate: hourlyRate,

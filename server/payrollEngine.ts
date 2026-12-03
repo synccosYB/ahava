@@ -422,3 +422,78 @@ export function computeWeeklyHours(
     },
   };
 }
+
+// --- Split pay (Yenty Klein case) --------------------------------------------
+
+export interface SplitPayDay {
+  date: string;
+  /** Hours paid on the employee's own (W-2) check that day — regular rate. */
+  w2Hours: number;
+  /** Hours routed to the overflow payee that day — regular rate, straight-time. */
+  overflowHours: number;
+}
+
+export interface SplitPayResult {
+  /** Per-day allocation, only days with worked hours, sorted by date. */
+  days: SplitPayDay[];
+  totalW2Hours: number;
+  totalOverflowHours: number;
+}
+
+/**
+ * Split an employee's worked days into a capped W-2 bucket and an overflow
+ * bucket, PER WORKWEEK. The first `weeklyCapHours` worked hours in each workweek
+ * stay on the employee's own check; everything above the cap that week overflows
+ * to a separate payee. BOTH buckets are plain regular straight-time hours — split
+ * pay deliberately carries NO overtime or double-time (the whole point is a flat
+ * cap on the primary check with the remainder paid straight to another payee).
+ *
+ * The cap is filled by the EARLIEST hours of each workweek (days processed
+ * chronologically), so a day straddling the cap is divided across the two
+ * buckets. Weeks are grouped with the same `workweekStartFor` the OT engine uses,
+ * so the boundary matches the rest of payroll. Deterministic — batch creation and
+ * any later recompute produce identical allocations.
+ *
+ * A non-positive cap sends everything to overflow; an absent/huge cap keeps
+ * everything on the W-2 check.
+ */
+export function computeSplitPay(
+  days: Array<{ date: string; hours: number }>,
+  weeklyCapHours: number,
+  workweekStartDay: number,
+): SplitPayResult {
+  const cap = Number.isFinite(weeklyCapHours) ? Math.max(0, weeklyCapHours) : 0;
+
+  // Group day indices by workweek, each week's days kept in date order.
+  const weeks = new Map<string, number[]>();
+  const worked = days
+    .map((d, i) => ({ d, i }))
+    .filter((x) => (x.d.hours || 0) > 0);
+  for (const { d, i } of worked) {
+    const key = workweekStartFor(d.date, workweekStartDay);
+    const arr = weeks.get(key);
+    if (arr) arr.push(i);
+    else weeks.set(key, [i]);
+  }
+
+  const perDay = new Map<string, SplitPayDay>();
+  let totalW2 = 0;
+  let totalOverflow = 0;
+
+  for (const idxs of weeks.values()) {
+    const ordered = [...idxs].sort((a, b) => days[a].date.localeCompare(days[b].date));
+    let remainingCap = cap;
+    for (const i of ordered) {
+      const hours = round2(Math.max(0, days[i].hours || 0));
+      const w2 = round2(Math.min(hours, Math.max(0, remainingCap)));
+      const overflow = round2(hours - w2);
+      remainingCap = round2(remainingCap - w2);
+      perDay.set(days[i].date, { date: days[i].date, w2Hours: w2, overflowHours: overflow });
+      totalW2 = round2(totalW2 + w2);
+      totalOverflow = round2(totalOverflow + overflow);
+    }
+  }
+
+  const outDays = Array.from(perDay.values()).sort((a, b) => a.date.localeCompare(b.date));
+  return { days: outDays, totalW2Hours: totalW2, totalOverflowHours: totalOverflow };
+}
