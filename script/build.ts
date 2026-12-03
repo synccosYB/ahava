@@ -1,6 +1,31 @@
 import { build as esbuild } from "esbuild";
 import { build as viteBuild } from "vite";
 import { rm, readFile } from "fs/promises";
+import { execSync } from "child_process";
+
+// Capture the commit + time this bundle is built from, baked into the server
+// bundle via esbuild `define` below. Surfaced at GET /api/version so a deploy
+// can be verified (frontend-only republishes that never restart the backend
+// have silently shipped stale server code before).
+function resolveBuildSha(): string {
+  try {
+    return execSync("git rev-parse HEAD", {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    // CI/deploy envs without .git sometimes expose the commit as an env var.
+    return (
+      process.env.BUILD_SHA ||
+      process.env.SOURCE_COMMIT ||
+      process.env.REPL_COMMIT ||
+      process.env.GIT_COMMIT ||
+      "unknown"
+    );
+  }
+}
+const BUILD_SHA = resolveBuildSha();
+const BUILD_TIME = new Date().toISOString();
 
 // server deps to bundle to reduce openat(2) syscalls
 // which helps cold start times
@@ -38,7 +63,7 @@ async function buildAll() {
   console.log("building client...");
   await viteBuild();
 
-  console.log("building server...");
+  console.log(`building server... (commit ${BUILD_SHA.slice(0, 7)}, ${BUILD_TIME})`);
   const pkg = JSON.parse(await readFile("package.json", "utf-8"));
   const allDeps = [
     ...Object.keys(pkg.dependencies || {}),
@@ -54,6 +79,8 @@ async function buildAll() {
     outfile: "dist/index.cjs",
     define: {
       "process.env.NODE_ENV": '"production"',
+      "process.env.BUILD_SHA": JSON.stringify(BUILD_SHA),
+      "process.env.BUILD_TIME": JSON.stringify(BUILD_TIME),
     },
     minify: true,
     external: externals,
