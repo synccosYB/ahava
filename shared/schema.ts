@@ -1426,6 +1426,18 @@ export const payrollBatchRecords = pgTable("payroll_batch_records", {
   bonusDescription: text("bonus_description"),
   hasIssues: boolean("has_issues").default(false).notNull(),
   issueDescription: text("issue_description"),
+  // Split pay (Yenty Klein case). When true this row is the OVERFLOW line: hours
+  // above the employee's weekly cap, paid to a separate payee at the regular rate
+  // straight-time. The overflow payee is frozen here at batch creation (snapshot,
+  // like the policy fields above) so a sent batch recomputes identically and the
+  // report can attribute the line without re-reading the employee's live config.
+  // False on every normal row — existing rows and non-split employees unaffected.
+  isSplitOverflow: boolean("is_split_overflow").default(false).notNull(),
+  overflowPayeeName: varchar("overflow_payee_name", { length: 200 }),
+  overflowPayeeTaxId: varchar("overflow_payee_tax_id", { length: 40 }),
+  overflowPayeeType: varchar("overflow_payee_type", { length: 20 }),
+  overflowPayeeEmployeeId: varchar("overflow_payee_employee_id").references(() => users.id),
+  overflowPayeeMemo: varchar("overflow_payee_memo", { length: 500 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 

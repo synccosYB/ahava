@@ -490,7 +490,14 @@ export async function computePayrollVerification(exportId: string): Promise<Payr
 
   // Only attendance-derived rows are recomputable from punch logs; PTO and
   // cash-out rows are snapshots of approved requests and are out of scope.
-  const attendanceRecords = records.filter((r) => r.recordType === "attendance");
+  // Split-pay employees are also out of scope: their rows carry a cap-allocated
+  // W-2 portion plus a separate overflow line, which do NOT map 1:1 to raw punch
+  // hours, so a naive recompute would false-flag them. Their split is
+  // deterministic from the frozen config and reads straight from the stored rows.
+  const splitEmployeeIds = new Set(records.filter((r) => r.isSplitOverflow).map((r) => r.employeeId));
+  const attendanceRecords = records.filter(
+    (r) => r.recordType === "attendance" && !r.isSplitOverflow && !splitEmployeeIds.has(r.employeeId),
+  );
 
   // Recompute the WEEKLY-aware split per employee. Records are grouped by
   // employee so weekly overtime is reconciled across the same workweek it was
@@ -830,7 +837,14 @@ export async function computePayrollDrift(exportId: string): Promise<PayrollDrif
   const changedRecords: PayrollDriftRecord[] = [];
   let recordsChecked = 0;
 
+  // Split-pay employees are out of scope for drift: their W-2 rows carry
+  // cap-allocated hours and there's a separate overflow line, neither of which
+  // maps 1:1 to raw punch hours. The split is deterministic from the frozen
+  // config; comparing to a naive punch recompute would only produce false drift.
+  const splitEmployeeIds = new Set(records.filter((r) => r.isSplitOverflow).map((r) => r.employeeId));
+
   for (const r of records) {
+    if (r.isSplitOverflow || splitEmployeeIds.has(r.employeeId)) continue;
     recordsChecked++;
     const snapshot: PayrollDriftValues = {
       regularHours: round2(r.regularHours || 0),

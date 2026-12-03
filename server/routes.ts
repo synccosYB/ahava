@@ -17,7 +17,7 @@ import { eq, desc, and, isNull, isNotNull, inArray, notInArray, gte, lte, sql } 
 import { writeAuditLog, getAuditContext } from "./services/audit";
 import { writeLedgerEntry, getLedgerContext, hoursDelta } from "./services/ledger";
 import { loadPolicyResolutionContext, getEffectivePolicy, getApplicablePolicies, getDefaultRulesForType, DEFAULT_ATTENDANCE_RULES, DEFAULT_PTO_RULES, DEFAULT_PAYROLL_RULES } from "./policyEngine";
-import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDailyHours, computeWeeklyHours, computeGrossPay, round2, type PayCalcPolicy } from "./payrollEngine";
+import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDailyHours, computeWeeklyHours, computeSplitPay, computeGrossPay, round2, type PayCalcPolicy } from "./payrollEngine";
 import { getAllowedPunchSources, isPunchSourceAllowed, punchSourceBlockedMessage } from "@shared/punchSources";
 import { buildEmployeeTimesheet } from "./timesheetService";
 import { buildPayrollReport, formatSummaryCsv } from "./services/payrollReport";
@@ -3938,6 +3938,13 @@ export async function registerRoutes(
         "useDevicePunchDirection",
         "requireLunchBreak",
         "overtimeWarningEnabled",
+        "splitPayEnabled",
+        "splitPayWeeklyCapHours",
+        "splitPayOverflowType",
+        "splitPayOverflowPayeeName",
+        "splitPayOverflowPayeeTaxId",
+        "splitPayOverflowEmployeeId",
+        "splitPayOverflowMemo",
         "hireDate",
         "terminationDate",
       ] as const;
@@ -11493,6 +11500,15 @@ export async function registerRoutes(
         graceMinutes: number;
         timezone: string;
         punctualityConfig: PunctualityBonusConfig;
+        // Split pay (Yenty Klein case): null unless enabled with a positive cap.
+        splitPay: {
+          weeklyCapHours: number;
+          overflowType: string;
+          overflowPayeeName: string;
+          overflowPayeeTaxId: string | null;
+          overflowPayeeEmployeeId: string | null;
+          overflowPayeeMemo: string | null;
+        } | null;
       }>();
       // Small per-batch cache so resolving the payroll company name never
       // re-queries the same company across employees.
@@ -11549,6 +11565,20 @@ export async function registerRoutes(
           graceMinutes,
           timezone,
           punctualityConfig,
+          // Split pay (Yenty Klein case): cap the W-2 check at N hours/week and
+          // route the overflow to a separate payee at the regular rate,
+          // straight-time. Only active when enabled AND a positive cap is set.
+          splitPay:
+            profile?.splitPayEnabled && (profile?.splitPayWeeklyCapHours ?? 0) > 0
+              ? {
+                  weeklyCapHours: profile.splitPayWeeklyCapHours as number,
+                  overflowType: profile.splitPayOverflowType ?? "company",
+                  overflowPayeeName: profile.splitPayOverflowPayeeName ?? "",
+                  overflowPayeeTaxId: profile.splitPayOverflowPayeeTaxId ?? null,
+                  overflowPayeeEmployeeId: profile.splitPayOverflowEmployeeId ?? null,
+                  overflowPayeeMemo: profile.splitPayOverflowMemo ?? null,
+                }
+              : null,
         };
         empResolutionCache.set(employeeId, resolved);
         return resolved;
@@ -11598,7 +11628,7 @@ export async function registerRoutes(
         }
 
         for (const [employeeId, groups] of groupsByEmployee) {
-          const { payCalc, payrollRules, rate, scheduledDays, payrollCompanyId, payrollCompanyName, taxClassification, employeeBonuses, schedules: empSchedules, graceMinutes, timezone: empTimezone, punctualityConfig } = await resolveEmp(employeeId);
+          const { payCalc, payrollRules, rate, scheduledDays, payrollCompanyId, payrollCompanyName, taxClassification, employeeBonuses, schedules: empSchedules, graceMinutes, timezone: empTimezone, punctualityConfig, splitPay } = await resolveEmp(employeeId);
           // Note #5: volunteers get no pay — exclude them from payroll entirely.
           if (taxClassification === "Volunteer") continue;
 
@@ -11667,6 +11697,22 @@ export async function registerRoutes(
           );
           const splitByDate = new Map(weekly.days.map(d => [d.date, d]));
 
+          // Split pay (Yenty Klein case). When on, this employee's own (W-2) check
+          // is capped at N hours/workweek and the rest overflows to a separate
+          // payee at the regular rate, straight-time (NO overtime). We replace the
+          // normal OT split for this employee: the attendance rows below carry only
+          // the capped W-2 hours (all regular), and a second set of overflow rows
+          // (emitted after this loop) carries the rest under the overflow payee.
+          const splitAlloc = splitPay
+            ? computeSplitPay(
+                dayMetas.map(d => ({ date: d.workDate, hours: d.dayHours })),
+                splitPay.weeklyCapHours,
+                payCalc.workweekStartDay,
+              )
+            : null;
+          const splitW2ByDate = splitAlloc ? new Map(splitAlloc.days.map(d => [d.date, d.w2Hours])) : null;
+          const splitOverflowByDate = splitAlloc ? new Map(splitAlloc.days.map(d => [d.date, d.overflowHours])) : null;
+
           // Weekly Punctuality Rate Bonus (Task: punctuality-bonus). When enabled
           // on the employee's payroll policy, evaluate each pay week's punctuality
           // (on-time on every scheduled day, PTO-excused absences, late→forfeit,
@@ -11715,9 +11761,10 @@ export async function registerRoutes(
               timeOffRequestId: null,
               recordType: "attendance",
               workDate: meta.workDate,
-              regularHours: split ? split.regularHours : 0,
-              overtimeHours: split ? split.overtimeHours : 0,
-              doubleTimeHours: split ? split.doubleTimeHours : 0,
+              // Split pay: the W-2 side is the capped hours, all regular, no OT.
+              regularHours: splitW2ByDate ? (splitW2ByDate.get(meta.workDate) ?? 0) : (split ? split.regularHours : 0),
+              overtimeHours: splitW2ByDate ? 0 : (split ? split.overtimeHours : 0),
+              doubleTimeHours: splitW2ByDate ? 0 : (split ? split.doubleTimeHours : 0),
               ptoHours: 0,
               otThresholdDaily: payCalc.otThresholdDaily,
               doubleTimeThresholdDaily: payCalc.doubleTimeThresholdDaily,
@@ -11741,6 +11788,58 @@ export async function registerRoutes(
               hasIssues: meta.hasIssue,
               issueDescription: meta.hasIssue ? `Missing punch data on ${meta.workDate}` : null,
             });
+          }
+
+          // Split pay (Yenty Klein case): emit the OVERFLOW line(s). One row per
+          // day that has hours above the weekly cap, all regular straight-time at
+          // the employee's regular rate (no OT/DT, no bonuses), with the overflow
+          // payee frozen onto the row. The report groups these under the overflow
+          // payee as a separate payout line. Same paying company — a different
+          // PAYEE within it, not a different processor.
+          if (splitPay && splitOverflowByDate) {
+            for (const meta of dayMetas) {
+              const overflowHours = splitOverflowByDate.get(meta.workDate) ?? 0;
+              if (overflowHours <= 0) continue;
+              await tx.insert(payrollBatchRecordsTable).values({
+                payrollExportId: created.id,
+                employeeId,
+                punchLogId: meta.primaryPunchId,
+                timeOffRequestId: null,
+                recordType: "attendance",
+                workDate: meta.workDate,
+                regularHours: overflowHours,
+                overtimeHours: 0,
+                doubleTimeHours: 0,
+                ptoHours: 0,
+                otThresholdDaily: payCalc.otThresholdDaily,
+                doubleTimeThresholdDaily: payCalc.doubleTimeThresholdDaily,
+                overtimeMultiplier: payCalc.overtimeMultiplier,
+                doubleTimeMultiplier: payCalc.doubleTimeMultiplier,
+                hourlyRate: rate,
+                policyVersion: payCalc.payrollPolicyVersion,
+                autoCalculateOt: payCalc.autoCalculateOT,
+                overtimeEnabled: payCalc.overtimeEnabled,
+                doubleTimeEnabled: payCalc.doubleTimeEnabled,
+                holidayOtExclusion: payCalc.holidayOtExclusion,
+                isHoliday: meta.isHoliday,
+                otThresholdWeekly: payCalc.otThresholdWeekly,
+                weeklyOvertimeEnabled: payCalc.weeklyOvertimeEnabled,
+                workweekStartDay: payCalc.workweekStartDay,
+                payrollCompanyId,
+                payrollCompanyName,
+                bonusAmount: 0,
+                bonusHours: 0,
+                bonusDescription: null,
+                hasIssues: false,
+                issueDescription: null,
+                isSplitOverflow: true,
+                overflowPayeeName: splitPay.overflowPayeeName,
+                overflowPayeeTaxId: splitPay.overflowPayeeTaxId,
+                overflowPayeeType: splitPay.overflowType,
+                overflowPayeeEmployeeId: splitPay.overflowPayeeEmployeeId,
+                overflowPayeeMemo: splitPay.overflowPayeeMemo,
+              });
+            }
           }
         }
 
@@ -12195,10 +12294,24 @@ export async function registerRoutes(
 
         const recCorrected = !!(r.punchLogId && correctedPunchLogIds.has(r.punchLogId));
 
-        if (!employeeRecords.has(r.employeeId)) {
-          employeeRecords.set(r.employeeId, new Map());
+        // Split pay (Yenty Klein case): an overflow row is a separate payee's
+        // payout — group it under a synthetic key with the frozen overflow-payee
+        // identity so it lists as its own line (straight-time, no OT), not folded
+        // into the employee's own W-2 row. Same paying company.
+        const isOverflow = !!r.isSplitOverflow;
+        const groupKey = isOverflow ? `${r.employeeId}::overflow` : r.employeeId;
+        const rowEmployeeName = isOverflow
+          ? (r.overflowPayeeName || `${employeeName} (overflow)`)
+          : employeeName;
+        const rowTaxClassification = isOverflow ? "1099" : (profile?.taxClassification || "W-2");
+        const rowPayee = isOverflow ? (r.overflowPayeeName || "") : (profile?.payeeName || "");
+        const rowPayeeMemo = isOverflow ? (r.overflowPayeeMemo || "") : (profile?.payeeMemo || "");
+        const rowPayType = isOverflow ? "Overflow" : payType;
+
+        if (!employeeRecords.has(groupKey)) {
+          employeeRecords.set(groupKey, new Map());
         }
-        const empDays = employeeRecords.get(r.employeeId)!;
+        const empDays = employeeRecords.get(groupKey)!;
         const dateKey = r.workDate;
         const trimmedBonusDesc = (r.bonusDescription || "").trim();
         if (empDays.has(dateKey)) {
@@ -12208,19 +12321,20 @@ export async function registerRoutes(
           existing.bonusAmount += bonusAmount;
           if (hourlyRate > existing.payRate) existing.payRate = hourlyRate;
           if (trimmedBonusDesc) existing.bonusDescriptions.push(trimmedBonusDesc);
-          if (payType === "Holiday") existing.payType = "Holiday";
+          if (rowPayType === "Holiday") existing.payType = "Holiday";
           if (recCorrected) existing.wasCorrected = true;
         } else {
           empDays.set(dateKey, {
-            employeeName,
-            taxClassification: profile?.taxClassification || "W-2",
+            employeeName: rowEmployeeName,
+            taxClassification: rowTaxClassification,
             payrollCompany,
             // Note #5: 1099 payee ("pay to the order of") + memo for the payroll
-            // company. Blank for W-2 / volunteers.
-            payee: profile?.payeeName || "",
-            payeeMemo: profile?.payeeMemo || "",
+            // company. Blank for W-2 / volunteers. For an overflow line this is
+            // the overflow payee.
+            payee: rowPayee,
+            payeeMemo: rowPayeeMemo,
             amount,
-            payType,
+            payType: rowPayType,
             department,
             paidHours: totalHours,
             payRate: hourlyRate,
