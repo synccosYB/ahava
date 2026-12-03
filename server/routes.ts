@@ -11534,6 +11534,15 @@ export async function registerRoutes(
           attendance: att?.version ?? null,
           payroll: pay?.version ?? null,
         });
+        // Mirror the live resolver's Ahava rules so a NEW batch computes (and
+        // freezes) overtime exactly as the timesheet shows it, independent of
+        // stale stored policy values or whether a migration reached this DB:
+        // weekly OT counts all worked hours (holidayOtExclusion off) and the
+        // workweek runs Thursday→Wednesday (workweekStartDay = 4). These values
+        // are frozen onto each new batch record below; already-sent batches keep
+        // their own frozen snapshot and are unaffected.
+        payCalc.holidayOtExclusion = false;
+        payCalc.workweekStartDay = 4;
         const profile = await storage.getEmploymentProfile(employeeId);
         let rate = 0;
         if (profile) {

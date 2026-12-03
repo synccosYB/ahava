@@ -153,6 +153,17 @@ export async function resolvePayCalcPolicy(employee: User, context?: PolicyResol
   // holidayOtExclusion (reconciliation reads the snapshot, not this resolver), so
   // paid periods are unaffected.
   policy.holidayOtExclusion = false;
+  // Ahava rule: the workweek runs Thursday→Wednesday (workweekStartDay = 4), the
+  // boundary weekly overtime is bucketed on. The client timesheet already anchors
+  // its week display on Thursday (client/src/lib/payroll-week.ts), and the code
+  // default is 4 — but a stale stored attendance policy carrying workweekStartDay
+  // 0 (Sunday) silently split a Thu–Wed period across two OT weeks, under-counting
+  // weekly overtime. Force it here for every LIVE computation so the OT week always
+  // matches the displayed week, regardless of the stored value or whether a
+  // migration reached a given database. Already-sent batches keep their own FROZEN
+  // workweekStartDay (reconciliation reads the snapshot via `?? resolved`), so paid
+  // periods are unaffected.
+  policy.workweekStartDay = 4;
   return policy;
 }
 

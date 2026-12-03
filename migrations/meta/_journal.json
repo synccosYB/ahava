@@ -680,6 +680,13 @@
       "when": 1780501700000,
       "tag": "0096_split_pay_overflow",
       "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1780501800000,
+      "tag": "0097_workweek_thursday",
+      "breakpoints": true
     }
   ]
 }
