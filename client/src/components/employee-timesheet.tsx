@@ -94,6 +94,9 @@ export type TimesheetEntry = {
   date: string;
   dayOfWeek: string;
   clockIn: string | null;
+  // Paid/effective start when an early fingerprint punch was capped to the
+  // schedule (later than clockIn). Shown as "paid from <time>". Null when not capped.
+  paidClockIn?: string | null;
   clockOut: string | null;
   breakMinutes: number;
   // Per-shift breakdown. Present when the day has completed punches; the table
@@ -894,6 +897,15 @@ export function EmployeeTimesheetTable({
                     <TableCell className="text-sm text-muted-foreground">{e.dayOfWeek}</TableCell>
                     <TableCell className="text-sm tabular-nums" data-testid={`text-timesheet-in-${e.date}`}>
                       <EditedTime iso={e.clockIn} tz={data.timezone} mark={inPunchId ? marks[inPunchId] : undefined} field="clockIn" />
+                      {e.paidClockIn && (
+                        <div
+                          className="text-[11px] text-muted-foreground"
+                          title="Clocked in before the scheduled start — paid time counts from the scheduled start"
+                          data-testid={`text-timesheet-paidfrom-${e.date}`}
+                        >
+                          paid from {formatTime12InTz(e.paidClockIn, data.timezone)}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="text-sm tabular-nums" data-testid={`text-timesheet-out-${e.date}`}>
                       <EditedTime iso={e.clockOut} tz={data.timezone} mark={outPunchId ? marks[outPunchId] : undefined} field="clockOut" />
@@ -959,6 +971,15 @@ export function EmployeeTimesheetTable({
                       <TableCell className="text-sm text-muted-foreground">{i === 0 ? e.dayOfWeek : ""}</TableCell>
                       <TableCell className="text-sm tabular-nums">
                         <EditedTime iso={seg.clockIn} tz={data.timezone} mark={seg.clockInPunchId ? marks[seg.clockInPunchId] : undefined} field="clockIn" />
+                        {i === 0 && e.paidClockIn && (
+                          <div
+                            className="text-[11px] text-muted-foreground"
+                            title="Clocked in before the scheduled start — paid time counts from the scheduled start"
+                            data-testid={`text-timesheet-paidfrom-${e.date}`}
+                          >
+                            paid from {formatTime12InTz(e.paidClockIn, data.timezone)}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="text-sm tabular-nums">
                         <EditedTime iso={seg.clockOut} tz={data.timezone} mark={seg.clockOutPunchId ? marks[seg.clockOutPunchId] : undefined} field="clockOut" />

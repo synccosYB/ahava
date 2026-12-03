@@ -51,6 +51,9 @@ export interface TimesheetEntry {
   date: string;
   dayOfWeek: string;
   clockIn: string | null;
+  // When an early fingerprint punch was schedule-capped, the PAID start (later
+  // than the actual clockIn). The UI shows "paid from <time>". Null when not capped.
+  paidClockIn?: string | null;
   clockOut: string | null;
   breakMinutes: number;
   // Per-shift breakdown of the day (see TimesheetSegment). Present only when the
@@ -317,6 +320,10 @@ export async function buildEmployeeTimesheet(
 
     if (datePunches.length > 0) {
       let firstIn: Date | null = null;
+      // The paid/effective start of the earliest punch (its roundedClockIn). When
+      // it's later than the actual clock-in, the punch was schedule-capped (an
+      // early fingerprint punch whose pay was moved to the scheduled start).
+      let firstInRounded: Date | null = null;
       let lastOut: Date | null = null;
       let breakMin = 0;
       let inProgress = false;
@@ -330,7 +337,12 @@ export async function buildEmployeeTimesheet(
         if (p.clockIn) {
           realInCount++;
           const t = new Date(p.clockIn);
-          if (!firstIn || t < firstIn) firstIn = t;
+          if (!firstIn || t < firstIn) {
+            firstIn = t;
+            firstInRounded = (p as { roundedClockIn?: Date | string | null }).roundedClockIn
+              ? new Date((p as { roundedClockIn: Date | string }).roundedClockIn)
+              : null;
+          }
         }
         if (p.clockOut && p.status !== MISSING_CLOCKOUT_STATUS) realOutCount++;
         if (
@@ -484,6 +496,13 @@ export async function buildEmployeeTimesheet(
         date: dateStr,
         dayOfWeek,
         clockIn: firstIn ? firstIn.toISOString() : null,
+        // When pay was capped to the schedule (early fingerprint punch), the paid
+        // start is later than the actual clock-in — expose it so the row can read
+        // "paid from 9:00" instead of looking like short hours. Null otherwise.
+        paidClockIn:
+          firstIn && firstInRounded && firstInRounded.getTime() - firstIn.getTime() > 60_000
+            ? firstInRounded.toISOString()
+            : null,
         // Show the real clock-out time even for attendance-only employees, so the
         // reviewer can see when they left (reference, not pay).
         clockOut: lastOut ? lastOut.toISOString() : null,
