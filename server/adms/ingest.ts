@@ -17,6 +17,7 @@ import { capStaleOpenShiftAtMaxShift, markOpenShiftMissing, autoFlagMissingPunch
 import { writeLedgerEntry } from "../services/ledger";
 import { MISSING_CLOCKIN_STATUS } from "../punchHours";
 import { punchDebounceRemaining } from "../services/punchDebounce";
+import { applyEarlyClockInCap } from "../services/scheduleCap";
 import { logger } from "../lib/logger";
 import type { BiometricDevice } from "@shared/schema";
 import { parseDevicePunchTime, deviceDirection, type AttendancePunch } from "./protocol";
@@ -195,6 +196,18 @@ export async function ingestPunches(
             continue;
           }
           throw err;
+        }
+        // Early clock-in cap: a fingerprint punch can't be rejected live like a
+        // web/kiosk one, so if it lands before the scheduled start we notify the
+        // employee and (only if reached) cap the paid start at the schedule.
+        // Best-effort — never blocks ingest. No-op when there's no schedule.
+        try {
+          const empForCap = await storage.getUser(userId);
+          if (empForCap) {
+            await applyEarlyClockInCap(empForCap, { punchLogId: record.id, punchAt, timezone: tz });
+          }
+        } catch (capErr) {
+          logger.warn("Early clock-in cap skipped", { source: "adms", employeeId: userId, err: capErr });
         }
         await safeLedger({
           eventType: "clock_in",
