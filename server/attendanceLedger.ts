@@ -368,6 +368,7 @@ export async function getLedgerForEmployee(
   startDate: string,
   endDate: string,
   now: Date = new Date(),
+  opts?: { persist?: boolean },
 ): Promise<LedgerDay[]> {
   const [punches, allTimeOff, ctx] = await Promise.all([
     storage.getAttendanceRecords(employee.id, startDate, endDate),
@@ -392,7 +393,11 @@ export async function getLedgerForEmployee(
     now,
   );
 
-  await persistEmployeeRange(employee.id, startDate, endDate, computed);
+  // Read-only callers (e.g. the overtime over-count audit) pass persist:false to
+  // compute the ledger without the diff-upsert write-through.
+  if (opts?.persist !== false) {
+    await persistEmployeeRange(employee.id, startDate, endDate, computed);
+  }
   return computed;
 }
 
