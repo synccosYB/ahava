@@ -25,6 +25,7 @@ const SUPER_ADMIN_USER_ID = "admin-dev-001";
 // One worked day for one employee (several same-day records are merged).
 export type PayrollReportDay = {
   employeeName: string;
+  clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
   payee: string;
@@ -49,6 +50,7 @@ export type PayrollReportDay = {
 export type PayrollReportEmployee = {
   employeeId: string;
   employeeName: string;
+  clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
   payee: string;
@@ -245,6 +247,7 @@ export async function buildPayrollReport(
     const location = user?.locationId ? (locMap.get(user.locationId) || "") : "";
     const profile = await getProfile(r.employeeId);
     const payrollProcessor = profile?.payrollProcessor || "";
+    const clockNumber = profile?.employeeNumber || "";
     const schedules = await getSchedules(r.employeeId);
     const payrollCompany = await getPayrollCompanyName(r, profile);
 
@@ -278,7 +281,8 @@ export async function buildPayrollReport(
     const jsDayOfWeek = getDayOfWeek(r.workDate);
     const scheduledDays = schedules.filter((s) => s.isActive).map((s) => s.dayOfWeek);
     let payType = "Regular";
-    if (r.recordType === "pto_cashout") payType = "PTO Cash-Out";
+    if (r.recordType === "adjustment") payType = "Adjustment";
+    else if (r.recordType === "pto_cashout") payType = "PTO Cash-Out";
     else if (r.recordType === "pto") payType = "Regular";
     else if (profile?.payType === "contractual") payType = "Contractual";
     else if (scheduledDays.length > 0 && !scheduledDays.includes(jsDayOfWeek)) payType = "Holiday";
@@ -315,6 +319,7 @@ export async function buildPayrollReport(
     } else {
       empDays.set(r.workDate, {
         employeeName: rowEmployeeName,
+        clockNumber,
         taxClassification: rowTaxClassification,
         payrollCompany,
         payee: rowPayee,
@@ -348,6 +353,7 @@ export async function buildPayrollReport(
     employees.push({
       employeeId,
       employeeName: first.employeeName,
+      clockNumber: first.clockNumber,
       taxClassification: first.taxClassification,
       payrollCompany: first.payrollCompany,
       payee: first.payee,

@@ -845,6 +845,8 @@ export async function computePayrollDrift(exportId: string): Promise<PayrollDrif
 
   for (const r of records) {
     if (r.isSplitOverflow || splitEmployeeIds.has(r.employeeId)) continue;
+    // Manual reimport adjustments have no source punch — out of scope for drift.
+    if (r.recordType === "adjustment") continue;
     recordsChecked++;
     const snapshot: PayrollDriftValues = {
       regularHours: round2(r.regularHours || 0),

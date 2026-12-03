@@ -117,6 +117,12 @@ export default function PayrollPrepPage() {
   const [customSplits, setCustomSplits] = useState<Set<SplitDimension>>(new Set());
   const [customPreview, setCustomPreview] = useState(true);
   const [customBusy, setCustomBusy] = useState(false);
+  // Round-trip reimport state.
+  type ReimportChange = { clockNumber: string; name: string; date?: string; oldHours: number; newHours: number; oldAmount: number; newAmount: number; adjustHours?: number; adjustAmount?: number; status: "changed" | "unchanged" | "unknown" | "error"; note?: string };
+  const [reimport, setReimport] = useState<{ batchId: string; format: ReportFormat; csv: string; openForEdit: boolean; changes: ReimportChange[] } | null>(null);
+  const [reimportBusy, setReimportBusy] = useState(false);
+  const importTargetRef = useRef<{ id: string; format: ReportFormat } | null>(null);
+  const importFileRef = useRef<HTMLInputElement | null>(null);
   const [form, setForm] = useState({
     periodStart: "",
     periodEnd: "",
@@ -319,6 +325,72 @@ export default function PayrollPrepPage() {
       });
     } finally {
       setExportingId(null);
+    }
+  };
+
+  // Round-trip: download an editable CSV (Clock # + editable columns), no status change.
+  const downloadForEditing = async (id: string, format: ReportFormat) => {
+    const batch = batches.find((b) => b.id === id);
+    try {
+      const res = await apiRequest("GET", `/api/payroll/exports/${id}/roundtrip-csv?format=${format}`);
+      const text = await res.text();
+      const blob = new Blob([text], { type: "text/csv" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `payroll_edit_${format}_${batch?.startDate}_to_${batch?.endDate}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast({ title: `Editable ${format} file downloaded`, description: "Edit it, then use Import edited CSV." });
+    } catch (err) {
+      const detail = isApiError(err) ? (err.payload as { message?: string })?.message || err.message : undefined;
+      toast({ title: "Download failed", description: detail, variant: "destructive" });
+    }
+  };
+
+  // Open the file picker for an import; the chosen format/batch is held in a ref.
+  const pickImportFile = (id: string, format: ReportFormat) => {
+    importTargetRef.current = { id, format };
+    importFileRef.current?.click();
+  };
+
+  // Read the chosen CSV, POST for a preview diff (no writes), open the review dialog.
+  const onImportFileChosen = async (file: File) => {
+    const target = importTargetRef.current;
+    if (!target) return;
+    setReimportBusy(true);
+    try {
+      const csv = await file.text();
+      const res = await apiRequest("POST", `/api/payroll/exports/${target.id}/reimport-preview`, { format: target.format, csv });
+      const data = (await res.json()) as { format: ReportFormat; openForEdit: boolean; changes: ReimportChange[] };
+      setReimport({ batchId: target.id, format: data.format, csv, openForEdit: data.openForEdit, changes: data.changes });
+    } catch (err) {
+      const detail = isApiError(err) ? (err.payload as { message?: string })?.message || err.message : undefined;
+      toast({ title: "Couldn't read that file", description: detail, variant: "destructive" });
+    } finally {
+      setReimportBusy(false);
+      if (importFileRef.current) importFileRef.current.value = "";
+    }
+  };
+
+  const applyReimport = async () => {
+    if (!reimport) return;
+    setReimportBusy(true);
+    try {
+      const res = await apiRequest("POST", `/api/payroll/exports/${reimport.batchId}/reimport-apply`, { format: reimport.format, csv: reimport.csv });
+      const data = (await res.json()) as { applied: number; skipped: Array<{ clockNumber: string; date?: string; reason: string }> };
+      queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports", reimport.batchId, "report"] });
+      toast({
+        title: `${data.applied} change(s) applied`,
+        description: data.skipped.length ? `${data.skipped.length} row(s) skipped — see details.` : undefined,
+      });
+      setReimport(null);
+    } catch (err) {
+      const detail = isApiError(err) ? (err.payload as { message?: string })?.message || err.message : undefined;
+      toast({ title: "Apply failed", description: detail, variant: "destructive" });
+    } finally {
+      setReimportBusy(false);
     }
   };
 
@@ -608,6 +680,23 @@ export default function PayrollPrepPage() {
                               >
                                 Custom export… <span className="ml-1 text-xs text-muted-foreground">(split / choose)</span>
                               </DropdownMenuItem>
+                              {batch.status !== "sent" && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem onClick={() => downloadForEditing(batch.id, "summary")} data-testid={`menu-edit-summary-${batch.id}`}>
+                                    Download to edit — Summary <span className="ml-1 text-xs text-muted-foreground">(+/- adjust)</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onClick={() => downloadForEditing(batch.id, "detailed")} data-testid={`menu-edit-detailed-${batch.id}`}>
+                                    Download to edit — Detailed <span className="ml-1 text-xs text-muted-foreground">(overwrite days)</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onClick={() => pickImportFile(batch.id, "summary")} data-testid={`menu-import-summary-${batch.id}`}>
+                                    Import edited CSV — Summary
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onClick={() => pickImportFile(batch.id, "detailed")} data-testid={`menu-import-detailed-${batch.id}`}>
+                                    Import edited CSV — Detailed
+                                  </DropdownMenuItem>
+                                </>
+                              )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         )}
@@ -687,6 +776,102 @@ export default function PayrollPrepPage() {
       </AlertDialog>
 
       <PunctualityBonusReview />
+
+      {/* Hidden file input for reimport */}
+      <input
+        ref={importFileRef}
+        type="file"
+        accept=".csv,text/csv"
+        className="hidden"
+        onChange={(e) => { const f = e.target.files?.[0]; if (f) onImportFileChosen(f); }}
+        data-testid="input-reimport-file"
+      />
+
+      {/* Reimport review (before → after) dialog */}
+      <Dialog open={!!reimport} onOpenChange={(open) => !open && setReimport(null)}>
+        <DialogContent className="max-w-4xl max-h-[85vh] overflow-y-auto" data-testid="dialog-reimport-review">
+          <DialogHeader>
+            <DialogTitle>Review changes before applying</DialogTitle>
+            <DialogDescription>
+              {reimport?.format === "detailed"
+                ? "Each changed day will overwrite that day's hours."
+                : "Each change adds a +/- adjustment to the employee's total."}
+              {" "}Nothing is applied until you click Apply.
+            </DialogDescription>
+          </DialogHeader>
+          {reimport && (() => {
+            const changed = reimport.changes.filter((c) => c.status === "changed");
+            const unknown = reimport.changes.filter((c) => c.status === "unknown");
+            const errored = reimport.changes.filter((c) => c.status === "error");
+            const money = (n: number) => `$${n.toFixed(2)}`;
+            return (
+              <div className="space-y-3">
+                <div className="flex gap-2 text-xs">
+                  <Badge variant="default" className="bg-green-600">{changed.length} changed</Badge>
+                  {unknown.length > 0 && <Badge variant="outline" className="border-amber-500 text-amber-600">{unknown.length} unknown Clock #</Badge>}
+                  {errored.length > 0 && <Badge variant="destructive">{errored.length} error</Badge>}
+                </div>
+                {!reimport.openForEdit && (
+                  <div className="flex items-center gap-2 rounded-md border border-amber-500 bg-amber-50 p-2 text-sm text-amber-700" data-testid="text-reimport-locked">
+                    <AlertTriangle className="h-4 w-4" /> This batch has been sent/locked — reimport edits are only allowed on open batches.
+                  </div>
+                )}
+                {changed.length === 0 && (
+                  <p className="text-sm text-muted-foreground">No changes detected in the file.</p>
+                )}
+                {changed.length > 0 && (
+                  <div className="rounded-md border">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="text-xs">Clock #</TableHead>
+                          <TableHead className="text-xs">Name</TableHead>
+                          {reimport.format === "detailed" && <TableHead className="text-xs">Date</TableHead>}
+                          <TableHead className="text-xs text-right">Hours: old → new</TableHead>
+                          <TableHead className="text-xs text-right">Amount: old → new</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {changed.map((c, i) => (
+                          <TableRow key={i} data-testid={`row-reimport-change-${i}`}>
+                            <TableCell className="text-sm tabular-nums">{c.clockNumber}</TableCell>
+                            <TableCell className="text-sm">{c.name}</TableCell>
+                            {reimport.format === "detailed" && <TableCell className="text-sm tabular-nums">{c.date}</TableCell>}
+                            <TableCell className="text-sm text-right tabular-nums">
+                              {formatHoursMinutes(c.oldHours)} <ArrowRight className="inline h-3 w-3" /> <strong>{formatHoursMinutes(c.newHours)}</strong>
+                              {reimport.format === "summary" && c.adjustHours ? <span className="ml-1 text-xs text-muted-foreground">({c.adjustHours >= 0 ? "+" : ""}{c.adjustHours}h)</span> : null}
+                            </TableCell>
+                            <TableCell className="text-sm text-right tabular-nums">
+                              {money(c.oldAmount)} <ArrowRight className="inline h-3 w-3" /> <strong>{money(c.newAmount)}</strong>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+                {(unknown.length > 0 || errored.length > 0) && (
+                  <div className="text-xs text-muted-foreground space-y-1">
+                    {unknown.map((c, i) => <div key={`u${i}`}>Skipped Clock # {c.clockNumber || "(blank)"}{c.date ? ` / ${c.date}` : ""}: {c.note}</div>)}
+                    {errored.map((c, i) => <div key={`e${i}`} className="text-destructive">Clock # {c.clockNumber || "(blank)"}: {c.note}</div>)}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setReimport(null)} data-testid="button-reimport-cancel">Cancel</Button>
+            <Button
+              onClick={applyReimport}
+              disabled={reimportBusy || !reimport?.openForEdit || reimport.changes.filter((c) => c.status === "changed").length === 0}
+              data-testid="button-reimport-apply"
+            >
+              {reimportBusy ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle className="h-4 w-4 mr-1" />}
+              Apply changes
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Custom / split export dialog */}
       <Dialog open={!!customBatchId} onOpenChange={(open) => !open && setCustomBatchId(null)}>

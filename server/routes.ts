@@ -21,6 +21,7 @@ import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDai
 import { getAllowedPunchSources, isPunchSourceAllowed, punchSourceBlockedMessage } from "@shared/punchSources";
 import { buildEmployeeTimesheet } from "./timesheetService";
 import { buildPayrollReport, formatSummaryCsv, formatDetailedCsv, splitReportEmployees, type ReportSplitDimension } from "./services/payrollReport";
+import { parseCsv, formatRoundtripSummaryCsv, formatRoundtripDetailedCsv, diffSummary, diffDetailed } from "./services/payrollReimport";
 import { getLedgerForEmployee, getLedgerForEmployees, getPersistedHoursRollup, summarizeLedger, recomputeLedger } from "./attendanceLedger";
 import { validatePunchIntegrity, type ExistingPunchForValidation, type PunchValidationResult } from "./punchValidation";
 import { importEmployeesFromBuffer } from "./services/employeeImport";
@@ -12648,6 +12649,148 @@ export async function registerRoutes(
     } catch (error) {
       console.error("Error generating custom payroll report:", error);
       handleRouteError(res, error, "Failed to generate custom payroll report");
+    }
+  });
+
+  // Round-trip: download an EDITABLE CSV (Clock # + editable columns). No status
+  // change. Summary = per-employee with blank Adjust Hours/$ (enter a +/- delta);
+  // detailed = per-day with an editable Hours column (overwrite).
+  app.get("/api/payroll/exports/:id/roundtrip-csv", requireAuth, requirePermission("payroll.export"), async (req: any, res) => {
+    try {
+      const format = req.query.format === "detailed" ? "detailed" : "summary";
+      const exp = await storage.getPayrollExport(String(req.params.id));
+      if (!exp) return res.status(404).json({ message: "Payroll export not found" });
+      const report = await buildPayrollReport(String(req.params.id), { includeSuperAdmin: isSuperAdmin(req) });
+      if (!report) return res.status(404).json({ message: "Payroll export not found" });
+      const csv = format === "detailed"
+        ? formatRoundtripDetailedCsv(report.employees)
+        : formatRoundtripSummaryCsv(report.employees);
+      res.setHeader("Content-Type", "text/csv");
+      res.setHeader("Content-Disposition", `attachment; filename="payroll_edit_${format}_${exp.startDate}_to_${exp.endDate}.csv"`);
+      res.send(csv);
+    } catch (error) {
+      console.error("Error generating round-trip CSV:", error);
+      handleRouteError(res, error, "Failed to generate editable CSV");
+    }
+  });
+
+  // Reimport PREVIEW: parse the edited CSV, match rows to this batch by Clock #,
+  // and return a per-account before→after diff. Read-only — writes nothing.
+  app.post("/api/payroll/exports/:id/reimport-preview", requireAuth, requirePermission("payroll.export"), async (req: any, res) => {
+    try {
+      const body = (req.body ?? {}) as { format?: string; csv?: string };
+      const format = body.format === "detailed" ? "detailed" : "summary";
+      if (typeof body.csv !== "string" || !body.csv.trim()) {
+        return res.status(400).json({ message: "No CSV content provided." });
+      }
+      const exp = await storage.getPayrollExport(String(req.params.id));
+      if (!exp) return res.status(404).json({ message: "Payroll export not found" });
+      const report = await buildPayrollReport(String(req.params.id), { includeSuperAdmin: isSuperAdmin(req) });
+      if (!report) return res.status(404).json({ message: "Payroll export not found" });
+
+      const rows = parseCsv(body.csv);
+      const openForEdit = exp.status !== "sent" && exp.status !== "locked";
+      if (format === "detailed") {
+        const { changes, headerOk } = diffDetailed(rows, report.employees);
+        if (!headerOk) return res.status(400).json({ message: "This doesn't look like a detailed edit file (missing Clock # / Date / Hours columns)." });
+        return res.json({ format, openForEdit, status: exp.status, changes });
+      }
+      const { changes, headerOk } = diffSummary(rows, report.employees);
+      if (!headerOk) return res.status(400).json({ message: "This doesn't look like a summary edit file (missing Clock # / Adjust columns)." });
+      res.json({ format, openForEdit, status: exp.status, changes });
+    } catch (error) {
+      console.error("Error previewing payroll reimport:", error);
+      handleRouteError(res, error, "Failed to preview the edited CSV");
+    }
+  });
+
+  // Reimport APPLY: apply the confirmed changes to an OPEN batch (not sent/locked).
+  // Summary → one adjustment record per employee (hours + $ delta). Detailed →
+  // overwrite the matched day's single attendance record. Re-diffs server-side
+  // from the submitted CSV so the client can't apply anything the preview didn't
+  // compute. Never touches sent/locked (already-paid) batches.
+  app.post("/api/payroll/exports/:id/reimport-apply", requireAuth, requirePermission("payroll.manage"), async (req: any, res) => {
+    try {
+      const body = (req.body ?? {}) as { format?: string; csv?: string };
+      const format = body.format === "detailed" ? "detailed" : "summary";
+      if (typeof body.csv !== "string" || !body.csv.trim()) {
+        return res.status(400).json({ message: "No CSV content provided." });
+      }
+      const exp = await storage.getPayrollExport(String(req.params.id));
+      if (!exp) return res.status(404).json({ message: "Payroll export not found" });
+      if (exp.status === "sent" || exp.status === "locked") {
+        return res.status(400).json({ message: "This batch has been sent/locked. Reimport edits are only allowed on open batches." });
+      }
+      const report = await buildPayrollReport(String(req.params.id), { includeSuperAdmin: isSuperAdmin(req) });
+      if (!report) return res.status(404).json({ message: "Payroll export not found" });
+      const records = await storage.getPayrollBatchRecords(String(req.params.id));
+      const adminUser = req.authUser as User;
+      const rows = parseCsv(body.csv);
+
+      let applied = 0;
+      const skipped: Array<{ clockNumber: string; date?: string; reason: string }> = [];
+
+      if (format === "detailed") {
+        const { changes } = diffDetailed(rows, report.employees);
+        for (const c of changes) {
+          if (c.status !== "changed") { if (c.status === "unknown" || c.status === "error") skipped.push({ clockNumber: c.clockNumber, date: c.date, reason: c.note || c.status }); continue; }
+          // The matched day must be ONE editable attendance record (not a split
+          // overflow, PTO, or a multi-record day) to overwrite unambiguously.
+          const dayRecs = records.filter((r) => r.employeeId === c.employeeId && r.workDate === c.date && r.recordType === "attendance" && !r.isSplitOverflow);
+          if (dayRecs.length !== 1) { skipped.push({ clockNumber: c.clockNumber, date: c.date, reason: `Day has ${dayRecs.length} editable records; fix it on the timesheet instead.` }); continue; }
+          await db.update(payrollBatchRecordsTable)
+            .set({ regularHours: c.newHours, overtimeHours: 0, doubleTimeHours: 0, hasIssues: true, issueDescription: `Hours overwritten via reimport (was ${c.oldHours}h)` })
+            .where(eq(payrollBatchRecordsTable.id, dayRecs[0].id));
+          applied++;
+        }
+      } else {
+        const { changes } = diffSummary(rows, report.employees);
+        for (const c of changes) {
+          if (c.status !== "changed") { if (c.status === "unknown" || c.status === "error") skipped.push({ clockNumber: c.clockNumber, reason: c.note || c.status }); continue; }
+          // One adjustment record carrying the hours delta (at the employee's rate)
+          // and any flat $ delta, filed on the batch's end date. Additive + audited.
+          const sample = records.find((r) => r.employeeId === c.employeeId);
+          await db.insert(payrollBatchRecordsTable).values({
+            payrollExportId: exp.id,
+            employeeId: c.employeeId!,
+            punchLogId: null,
+            timeOffRequestId: null,
+            recordType: "adjustment",
+            workDate: exp.endDate,
+            regularHours: c.adjustHours,
+            overtimeHours: 0,
+            doubleTimeHours: 0,
+            ptoHours: 0,
+            hourlyRate: sample?.hourlyRate ?? null,
+            payrollCompanyId: sample?.payrollCompanyId ?? null,
+            payrollCompanyName: sample?.payrollCompanyName ?? null,
+            bonusAmount: c.adjustAmount,
+            bonusHours: 0,
+            bonusDescription: `Reimport adjustment: ${c.adjustHours >= 0 ? "+" : ""}${c.adjustHours}h, ${c.adjustAmount >= 0 ? "+$" : "-$"}${Math.abs(c.adjustAmount).toFixed(2)}`,
+            hasIssues: false,
+          });
+          applied++;
+        }
+      }
+
+      try {
+        const auditCtx = getAuditContext(req);
+        await writeAuditLog({
+          actorUserId: adminUser.id,
+          targetType: "payroll_export",
+          targetId: exp.id,
+          action: "payroll_export.reimport_applied",
+          newValue: { format, applied, skipped: skipped.length },
+          ...auditCtx,
+        });
+      } catch (sideErr) {
+        console.warn("Reimport audit write failed (changes still applied):", sideErr);
+      }
+
+      res.json({ applied, skipped });
+    } catch (error) {
+      console.error("Error applying payroll reimport:", error);
+      handleRouteError(res, error, "Failed to apply the edited CSV");
     }
   });
 
