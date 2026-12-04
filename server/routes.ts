@@ -1285,9 +1285,19 @@ export async function registerRoutes(
     ]);
     const match = evaluateRoleForUser(user, profile, rules);
     const { password: _password, passwordHash: _passwordHash, ...safeUser } = user;
+    // Whether this user can be LOCATION-SCOPED: they can view other people (hold a
+    // "view others" permission) but are not an admin (admins always see everyone,
+    // so scoping is moot for them). Drives whether the Management Scope editor is
+    // offered — so any reviewer/manager-type role, not just the built-in Manager,
+    // can be limited to specific locations.
+    const perms = await resolveUserPermissions(id);
+    const VIEW_OTHERS_PERMS = ["users.view", "attendance.view_team", "attendance.view_all", "pto.view_team", "payroll.view_all", "payroll.view_batches"];
+    const isAdminUser = user.role === "admin" || perms.has("system.super_admin");
+    const canBeLocationScoped = !isAdminUser && VIEW_OTHERS_PERMS.some((p) => perms.has(p));
     res.set("Cache-Control", "private, no-store").json({
       ...safeUser,
       assignedByRule: match ? { id: match.rule.id, name: match.rule.name } : null,
+      canBeLocationScoped,
     });
   });
 
@@ -4042,6 +4052,16 @@ export async function registerRoutes(
     return new Set();
   }
 
+  // Whether a requester may view OTHER people's timesheets/attendance (then scoped
+  // to their team by getTeamUserIds). Permission-based so any reviewer-type role —
+  // e.g. a custom "Timesheet Reviewer" — works, not only the built-in admin/manager
+  // roles. Needs a team/all attendance view permission.
+  async function canViewTeamTimesheets(user: User): Promise<boolean> {
+    if (user.role === "admin" || user.role === "manager") return true;
+    const perms = await resolveUserPermissions(user.id);
+    return perms.has("attendance.view_team") || perms.has("attendance.view_all") || perms.has("attendance.edit") || perms.has("attendance.approve_corrections");
+  }
+
   app.get("/api/time-off/pending", requireAuth, requirePermission("pto.approve"), async (req, res) => {
     const user = (req as any).authUser as User;
     const isRequesterAdmin = user.role === "admin";
@@ -6637,7 +6657,7 @@ export async function registerRoutes(
       const requester = req.authUser as User;
       const employeeId = String(req.params.employeeId);
       if (employeeId !== requester.id) {
-        if (requester.role !== "admin" && requester.role !== "manager") {
+        if (!(await canViewTeamTimesheets(requester))) {
           return res.status(403).json({ message: "Not authorized to review this employee." });
         }
         const teamIds = await getTeamUserIds(requester);
@@ -6686,7 +6706,7 @@ export async function registerRoutes(
 
       // Permissions: employees can only view their own; managers see their team; admins see anyone.
       if (employeeId !== requester.id) {
-        if (requester.role !== "admin" && requester.role !== "manager") {
+        if (!(await canViewTeamTimesheets(requester))) {
           return res.status(403).json({ message: "Not authorized to view this timesheet." });
         }
         const teamIds = await getTeamUserIds(requester);
@@ -6735,7 +6755,7 @@ export async function registerRoutes(
   app.get("/api/timesheet/eligible-employees", requireAuth, async (req: any, res) => {
     try {
       const requester = req.authUser as User;
-      if (requester.role !== "admin" && requester.role !== "manager") {
+      if (!(await canViewTeamTimesheets(requester))) {
         return res.json([]);
       }
       const teamIds = await getTeamUserIds(requester);
