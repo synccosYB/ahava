@@ -51,6 +51,10 @@ import {
 
 type EmployeeDetails = User & {
   assignedByRule?: { id: string; name: string } | null;
+  // True when this user can view others (holds a "view others" permission) but
+  // isn't an admin — i.e. they can be limited to specific locations via the
+  // Management Scope editor. Set by GET /api/users/:id.
+  canBeLocationScoped?: boolean;
 };
 
 const REQUIRED_DOCUMENT_TYPES = [
@@ -3671,7 +3675,7 @@ function EmployeeProfile({
         </TabsContent>
 
         <TabsContent value="employment" className="space-y-6">
-          {user?.role === "manager" && (
+          {(user?.canBeLocationScoped || user?.role === "manager") && (
             <ManagerScopeEditor userId={userId} />
           )}
           <Card data-testid="card-employment">
@@ -5325,10 +5329,12 @@ function ManagerScopeEditor({ userId }: { userId: string }) {
       <CardHeader>
         <CardTitle>Management Scope</CardTitle>
         <p className="text-sm text-muted-foreground">
-          What this manager can see. Each row is one "hat" — the manager sees the
-          sum of all rows. Leave a location or department as "All" to cover every
-          one. Example: <em>All of Sumner</em> plus <em>Vision at Kingston</em>.
-          With no rows, the manager falls back to their own department memberships.
+          Which locations/departments this person can see (e.g. a Timesheet
+          Reviewer limited to certain locations). Each row is one "hat" — they see
+          the sum of all rows. Leave a location or department as "All" to cover
+          every one. Example: <em>All of Sumner</em> plus <em>Vision at Kingston</em>.
+          With no rows, they fall back to their own location/department memberships.
+          Admins always see everyone and aren't limited here.
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
