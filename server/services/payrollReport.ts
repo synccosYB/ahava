@@ -28,6 +28,7 @@ export type PayrollReportDay = {
   clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
+  payrollCompanyId: string | null;
   payee: string;
   payeeMemo: string;
   amount: number;
@@ -53,6 +54,7 @@ export type PayrollReportEmployee = {
   clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
+  payrollCompanyId: string | null;
   payee: string;
   payeeMemo: string;
   department: string;
@@ -128,6 +130,40 @@ export function formatDetailedCsv(
     csv += `${escapeCSV(e.employeeName + " - Paid Totals")},${escapeCSV(e.taxClassification)},${escapeCSV(e.payrollCompany)},${escapeCSV(e.payee)},${escapeCSV(e.payeeMemo)},${rate(e.payRate)},${money(e.totalAmount)},,,${hours(e.totalPaidHours)},,,${totalBonusCell},\n`;
   }
   return csv;
+}
+
+/**
+ * Turn a free-text label (a location or paying-company name) into a short,
+ * uppercase, alphanumeric segment for a Payroll ID. Diacritics are stripped,
+ * runs of non-alphanumerics collapse away, and the result is capped so the code
+ * stays readable (e.g. "Sumner Ave." → "SUMNER", "B.C.M. Payroll" → "BCMPAY").
+ * The numeric sequence carries uniqueness, so a collision here is harmless.
+ */
+export function payrollIdSegment(label: string | null | undefined, max = 8): string {
+  const cleaned = (label ?? "")
+    .normalize("NFKD").replace(/[̀-ͯ]/g, "")
+    .toUpperCase().replace(/[^A-Z0-9]+/g, "");
+  return cleaned.slice(0, max);
+}
+
+/**
+ * Render a Payroll ID code: PR-{year}-{seq4}-{LOCATION}-{PAYINGCOMPANY}. The
+ * location segment is omitted when the report isn't split by location (null
+ * locationLabel); an empty company falls back to "NONE".
+ */
+export function formatPayrollIdCode(args: {
+  year: number;
+  seq: number;
+  locationLabel?: string | null;
+  companyLabel?: string | null;
+}): string {
+  const seq = String(args.seq).padStart(4, "0");
+  const loc = args.locationLabel ? payrollIdSegment(args.locationLabel) : "";
+  const co = payrollIdSegment(args.companyLabel) || "NONE";
+  const parts = [`PR`, String(args.year), seq];
+  if (loc) parts.push(loc);
+  parts.push(co);
+  return parts.join("-");
 }
 
 /** Report split dimensions an admin can group a custom export by. */
@@ -250,6 +286,7 @@ export async function buildPayrollReport(
     const clockNumber = profile?.employeeNumber || "";
     const schedules = await getSchedules(r.employeeId);
     const payrollCompany = await getPayrollCompanyName(r, profile);
+    const payrollCompanyId = r.payrollCompanyId ?? profile?.payrollCompanyId ?? null;
 
     // Prefer the rate frozen on the record; fall back to the live profile for
     // legacy rows so historical exports never drift.
@@ -322,6 +359,7 @@ export async function buildPayrollReport(
         clockNumber,
         taxClassification: rowTaxClassification,
         payrollCompany,
+        payrollCompanyId,
         payee: rowPayee,
         payeeMemo: rowPayeeMemo,
         amount,
@@ -356,6 +394,7 @@ export async function buildPayrollReport(
       clockNumber: first.clockNumber,
       taxClassification: first.taxClassification,
       payrollCompany: first.payrollCompany,
+      payrollCompanyId: first.payrollCompanyId,
       payee: first.payee,
       payeeMemo: first.payeeMemo,
       department: first.department,

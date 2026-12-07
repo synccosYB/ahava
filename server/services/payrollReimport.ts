@@ -20,8 +20,14 @@ import type { PayrollReportEmployee } from "./payrollReport";
 
 // --- CSV parse / number helpers ---------------------------------------------
 
-/** Minimal RFC-4180-ish CSV parser (handles quotes, escaped quotes, CRLF). */
-export function parseCsv(text: string): string[][] {
+/**
+ * Minimal RFC-4180-ish CSV parser (handles quotes, escaped quotes, CRLF). The
+ * delimiter defaults to comma but can be a semicolon for euro-locale Excel,
+ * which saves CSVs with `;`. A leading UTF-8 BOM (which Excel prepends) is
+ * stripped so the first header cell still matches.
+ */
+export function parseCsv(text: string, delimiter = ","): string[][] {
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -34,13 +40,26 @@ export function parseCsv(text: string): string[][] {
         else inQuotes = false;
       } else field += c;
     } else if (c === '"') inQuotes = true;
-    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === delimiter) { row.push(field); field = ""; }
     else if (c === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
     else if (c === "\r") { /* ignore */ }
     else field += c;
   }
   if (field.length > 0 || row.length > 0) { row.push(field); rows.push(row); }
   return rows;
+}
+
+/**
+ * Parse an uploaded CSV, auto-detecting a comma vs. semicolon delimiter from the
+ * first non-empty line (euro-locale Excel uses `;`). Prefers whichever delimiter
+ * yields more columns on that line.
+ */
+export function parseUploadedCsv(text: string): string[][] {
+  const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const firstLine = clean.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "";
+  const commas = (firstLine.match(/,/g) ?? []).length;
+  const semis = (firstLine.match(/;/g) ?? []).length;
+  return parseCsv(text, semis > commas ? ";" : ",");
 }
 
 /** Parse a user-entered number: blank → 0, strips $ , spaces, allows +/-. */
@@ -136,6 +155,10 @@ export function diffSummary(
   if (!h || h.idx["adjust hours"] === undefined || h.idx["adjust $"] === undefined) {
     return { changes: [], headerOk: false };
   }
+  // Whether the file carries the "Current Hours"/"Current Amount" columns, so we
+  // can also honor a direct overwrite of the total (not just the Adjust delta).
+  const curHoursCol = h.idx["current hours"];
+  const curAmountCol = h.idx["current amount"];
   const byClock = new Map(employees.filter((e) => e.clockNumber).map((e) => [e.clockNumber.trim(), e]));
   const changes: ReimportSummaryChange[] = [];
   for (let i = h.dataStart; i < csvRows.length; i++) {
@@ -154,13 +177,46 @@ export function diffSummary(
       changes.push({ clockNumber, employeeId: null, name, adjustHours: adjH, adjustAmount: adjA, oldHours: 0, oldAmount: 0, newHours: 0, newAmount: 0, status: "unknown", note: "No employee in this batch with that Clock #." });
       continue;
     }
+
+    // Resolve the effective hours/$ delta. An explicit Adjust entry wins. When
+    // the Adjust columns are both blank, fall back to treating a changed
+    // "Current Hours"/"Current Amount" total as an OVERWRITE and derive the
+    // implied delta — so editing the total column (the natural mistake) still
+    // takes effect. The derived delta lands the new total exactly on what the
+    // admin typed.
+    let effAdjH = adjH;
+    let effAdjA = adjA;
+    let viaOverwrite = false;
     if (adjH === 0 && adjA === 0) {
+      const typedHours = curHoursCol !== undefined ? parseNum(r[curHoursCol]) : null;
+      const typedAmount = curAmountCol !== undefined ? parseNum(r[curAmountCol]) : null;
+      const hoursEdited = typedHours !== null && typedHours >= 0 && round2(typedHours) !== round2(emp.totalPaidHours);
+      const amountEdited = typedAmount !== null && round2(typedAmount) !== round2(emp.totalAmount);
+      if (hoursEdited || amountEdited) {
+        viaOverwrite = true;
+        const targetHours = hoursEdited ? (typedHours as number) : emp.totalPaidHours;
+        effAdjH = round2(targetHours - emp.totalPaidHours);
+        // Amount implied purely by the hours change (at the employee's rate).
+        const amountFromHours = round2(emp.totalAmount + effAdjH * emp.payRate);
+        // If they also overwrote the Amount total, make up the difference as a
+        // flat $ delta so the new total equals exactly what they typed.
+        effAdjA = amountEdited ? round2((typedAmount as number) - amountFromHours) : 0;
+      }
+    }
+
+    if (effAdjH === 0 && effAdjA === 0) {
       changes.push({ clockNumber, employeeId: emp.employeeId, name, adjustHours: 0, adjustAmount: 0, oldHours: emp.totalPaidHours, oldAmount: emp.totalAmount, newHours: emp.totalPaidHours, newAmount: emp.totalAmount, status: "unchanged" });
       continue;
     }
-    const newHours = round2(emp.totalPaidHours + adjH);
-    const newAmount = round2(emp.totalAmount + adjH * emp.payRate + adjA);
-    changes.push({ clockNumber, employeeId: emp.employeeId, name, adjustHours: round2(adjH), adjustAmount: round2(adjA), oldHours: round2(emp.totalPaidHours), oldAmount: round2(emp.totalAmount), newHours, newAmount, status: "changed" });
+    const newHours = round2(emp.totalPaidHours + effAdjH);
+    const newAmount = round2(emp.totalAmount + effAdjH * emp.payRate + effAdjA);
+    changes.push({
+      clockNumber, employeeId: emp.employeeId, name,
+      adjustHours: round2(effAdjH), adjustAmount: round2(effAdjA),
+      oldHours: round2(emp.totalPaidHours), oldAmount: round2(emp.totalAmount),
+      newHours, newAmount, status: "changed",
+      note: viaOverwrite ? "From the edited total (Current column)." : undefined,
+    });
   }
   return { changes, headerOk: true };
 }

@@ -16,6 +16,7 @@ function emp(over: Partial<PayrollReportEmployee>): PayrollReportEmployee {
     employeeName: over.employeeName ?? "Test Person",
     taxClassification: over.taxClassification ?? "W-2",
     payrollCompany: over.payrollCompany ?? "Acme",
+    payrollCompanyId: over.payrollCompanyId ?? null,
     payee: "",
     payeeMemo: "",
     department: "",
@@ -78,7 +79,7 @@ test("formatters emit a title + header and a row per employee", () => {
   assert.ok(summary.includes("Test Person"));
 
   const detailed = formatDetailedCsv(
-    [emp({ days: [{ employeeName: "Test Person", taxClassification: "W-2", payrollCompany: "Acme", payee: "", payeeMemo: "", amount: 100, payType: "Regular", department: "", location: "Brooklyn", payrollProcessor: "EZ Payroll", paidHours: 5, payRate: 20, dateWorked: "Mon, 11/02/2026", sortDate: "2026-11-02", wasCorrected: false, bonusAmount: 0, bonusDescriptions: [] }] })],
+    [emp({ days: [{ employeeName: "Test Person", taxClassification: "W-2", payrollCompany: "Acme", payrollCompanyId: null, payee: "", payeeMemo: "", amount: 100, payType: "Regular", department: "", location: "Brooklyn", payrollProcessor: "EZ Payroll", paidHours: 5, payRate: 20, dateWorked: "Mon, 11/02/2026", sortDate: "2026-11-02", wasCorrected: false, bonusAmount: 0, bonusDescriptions: [] }] })],
     "Nov 1 - Nov 7",
   );
   assert.ok(detailed.includes("Date Worked"));
