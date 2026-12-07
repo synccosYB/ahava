@@ -17,7 +17,7 @@ import type { PayrollReportEmployee, PayrollReportDay } from "../services/payrol
 
 function day(over: Partial<PayrollReportDay>): PayrollReportDay {
   return {
-    employeeName: "P", clockNumber: "100", taxClassification: "W-2", payrollCompany: "", payee: "", payeeMemo: "",
+    employeeName: "P", clockNumber: "100", taxClassification: "W-2", payrollCompany: "", payrollCompanyId: null, payee: "", payeeMemo: "",
     amount: 0, payType: "Regular", department: "", location: "", payrollProcessor: "",
     paidHours: 0, payRate: 20, dateWorked: "", sortDate: "2026-11-02", wasCorrected: false, bonusAmount: 0, bonusDescriptions: [],
     ...over,
@@ -26,7 +26,7 @@ function day(over: Partial<PayrollReportDay>): PayrollReportDay {
 function emp(over: Partial<PayrollReportEmployee>): PayrollReportEmployee {
   return {
     employeeId: "u1", employeeName: "Test Person", clockNumber: "100", taxClassification: "W-2",
-    payrollCompany: "Acme", payee: "", payeeMemo: "", department: "", location: "", payrollProcessor: "",
+    payrollCompany: "Acme", payrollCompanyId: null, payee: "", payeeMemo: "", department: "", location: "", payrollProcessor: "",
     payType: "Regular", payRate: 20, days: [], totalAmount: 800, totalPaidHours: 40, totalBonusAmount: 0,
     ...over,
   };

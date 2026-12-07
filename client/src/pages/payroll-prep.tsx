@@ -20,7 +20,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { DollarSign, Plus, Download, Lock, AlertTriangle, Loader2, FileText, CheckCircle, XCircle, Unlock, Eye, Info, RefreshCw, ArrowRight, Send, ChevronLeft, ChevronRight, CalendarClock, Users, ChevronDown } from "lucide-react";
+import { DollarSign, Plus, Download, Lock, AlertTriangle, Loader2, FileText, CheckCircle, XCircle, Unlock, Eye, Info, RefreshCw, ArrowRight, Send, ChevronLeft, ChevronRight, CalendarClock, Users, ChevronDown, Mail } from "lucide-react";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -47,6 +47,11 @@ type EnrichedBatchRecord = PayrollBatchRecord & { employeeName: string };
 
 type ReportFormat = "detailed" | "summary";
 type SplitDimension = "location" | "taxClass" | "payrollCompany" | "processor";
+
+// Options for sending a batch to its payroll company (download vs. email).
+type SendOpts = { deliver?: "download" | "email"; markSent?: boolean; companyIds?: string[]; acknowledgeAdjustments?: boolean };
+// A payroll company represented in a batch, with its on-file email + headcount.
+type PayingCompany = { companyId: string | null; name: string; email: string | null; employeeCount: number };
 const SPLIT_OPTIONS: { key: SplitDimension; label: string }[] = [
   { key: "location", label: "Location" },
   { key: "taxClass", label: "Tax classification (W-2 / 1099)" },
@@ -104,7 +109,13 @@ export default function PayrollPrepPage() {
   const [reExportWarning, setReExportWarning] = useState<{ id: string; format: ReportFormat } | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
-  const [sendAdjWarn, setSendAdjWarn] = useState<{ id: string; count: number } | null>(null);
+  const [sendAdjWarn, setSendAdjWarn] = useState<{ id: string; count: number; opts: SendOpts } | null>(null);
+  // Email-to-payroll dialog: which batch, the paying companies in it, and the
+  // current company selection (ids). null = closed.
+  const [sendDialog, setSendDialog] = useState<{ batchId: string } | null>(null);
+  const [payingCompanies, setPayingCompanies] = useState<PayingCompany[] | null>(null);
+  const [payingBusy, setPayingBusy] = useState(false);
+  const [selectedCompanyIds, setSelectedCompanyIds] = useState<Set<string>>(new Set());
   const [detailBatchId, setDetailBatchId] = useState<string | null>(null);
   const [summaryBatchId, setSummaryBatchId] = useState<string | null>(null);
   const [driftResults, setDriftResults] = useState<Record<string, PayrollDriftResult>>({});
@@ -433,36 +444,90 @@ export default function PayrollPrepPage() {
   };
 
   // "Send to Payroll Company": generate one report per payroll company (and per
-  // location when the saved default says so) and download each. Guards on pending
-  // adjustments (409) → confirm dialog to go back or send anyway.
-  const doSend = async (id: string, acknowledgeAdjustments = false) => {
+  // location when the saved default says so). Three modes:
+  //   • deliver "download", markSent false → just download, batch stays Exported.
+  //   • deliver "download", markSent true  → download AND mark the batch Sent.
+  //   • deliver "email"                    → email each company its report; always
+  //     marks Sent. companyIds narrows which companies get it (omit = all).
+  // Guards on pending adjustments (409) → confirm dialog to go back or send anyway.
+  const doSend = async (id: string, opts: SendOpts = {}) => {
+    const deliver = opts.deliver ?? "download";
     setSendingId(id);
     try {
-      const res = await apiRequest("POST", `/api/payroll/exports/${id}/send-to-payroll`, { acknowledgeAdjustments });
-      const data = await res.json() as { version: number; files: Array<{ filename: string; content: string }> };
-      (data.files ?? []).forEach((f, i) => {
-        setTimeout(() => {
-          const blob = new Blob([f.content], { type: "text/csv" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = f.filename;
-          a.click();
-          URL.revokeObjectURL(url);
-        }, i * 300);
+      const res = await apiRequest("POST", `/api/payroll/exports/${id}/send-to-payroll`, {
+        deliver,
+        markSent: opts.markSent ?? false,
+        ...(opts.companyIds ? { companyIds: opts.companyIds } : {}),
+        acknowledgeAdjustments: opts.acknowledgeAdjustments ?? false,
       });
+      const data = await res.json() as {
+        version: number;
+        marked?: boolean;
+        delivered?: string;
+        files: Array<{ filename: string; content: string }>;
+        emailResults?: Array<{ payrollCompany: string; to: string | null; ok: boolean; error?: string }>;
+      };
+
+      if (deliver === "download") {
+        (data.files ?? []).forEach((f, i) => {
+          setTimeout(() => {
+            const blob = new Blob([f.content], { type: "text/csv" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = f.filename;
+            a.click();
+            URL.revokeObjectURL(url);
+          }, i * 300);
+        });
+      }
+
       setSendAdjWarn(null);
+      setSendDialog(null);
       queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
-      toast({ title: "Sent to payroll company", description: `${data.files?.length ?? 0} report(s) downloaded${data.version > 1 ? ` · export v${data.version}` : ""}` });
+
+      if (deliver === "email") {
+        const ok = (data.emailResults ?? []).filter((r) => r.ok).length;
+        const failed = (data.emailResults ?? []).filter((r) => !r.ok);
+        toast({
+          title: failed.length ? `Emailed ${ok}, ${failed.length} failed` : `Emailed ${ok} payroll ${ok === 1 ? "company" : "companies"}`,
+          description: failed.length ? failed.map((f) => `${f.payrollCompany}: ${f.error ?? "failed"}`).join(" · ") : `Batch marked sent · export v${data.version}`,
+          variant: failed.length ? "destructive" : undefined,
+        });
+      } else {
+        toast({
+          title: data.marked ? "Sent to payroll company" : "Reports downloaded",
+          description: `${data.files?.length ?? 0} report(s) downloaded${data.marked ? ` · batch marked sent · export v${data.version}` : " · batch not marked sent"}`,
+        });
+      }
     } catch (err) {
       if (isApiError(err) && err.status === 409 && (err.payload as { requiresAdjustmentAck?: boolean })?.requiresAdjustmentAck) {
         const count = (err.payload as { pendingAdjustments?: number }).pendingAdjustments ?? 0;
-        setSendAdjWarn({ id, count });
+        setSendAdjWarn({ id, count, opts });
       } else {
         toast({ title: "Could not send to payroll", description: err instanceof Error ? err.message : undefined, variant: "destructive" });
       }
     } finally {
       setSendingId(null);
+    }
+  };
+
+  // Open the "email to payroll company" dialog: load which companies the batch
+  // pays and pre-select the ones that have an email on file.
+  const openEmailDialog = async (batchId: string) => {
+    setSendDialog({ batchId });
+    setPayingCompanies(null);
+    setPayingBusy(true);
+    try {
+      const res = await apiRequest("GET", `/api/payroll/exports/${batchId}/paying-companies`);
+      const data = await res.json() as PayingCompany[];
+      setPayingCompanies(data);
+      setSelectedCompanyIds(new Set(data.filter((c) => c.companyId && c.email).map((c) => c.companyId as string)));
+    } catch (err) {
+      toast({ title: "Could not load payroll companies", description: err instanceof Error ? err.message : undefined, variant: "destructive" });
+      setSendDialog(null);
+    } finally {
+      setPayingBusy(false);
     }
   };
 
@@ -706,16 +771,40 @@ export default function PayrollPrepPage() {
                           </Button>
                         )}
                         {(batch.status === "exported" || batch.status === "sent") && (
-                          <Button
-                            variant={batch.status === "sent" ? "outline" : "default"}
-                            size="sm"
-                            onClick={() => doSend(batch.id)}
-                            disabled={sendingId === batch.id}
-                            data-testid={`button-send-payroll-${batch.id}`}
-                          >
-                            {sendingId === batch.id ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Send className="h-3 w-3 mr-1" />}
-                            {batch.status === "sent" ? `Re-send${(batch.exportVersion ?? 0) > 0 ? ` (v${(batch.exportVersion ?? 0) + 1})` : ""}` : "Send to Payroll Company"}
-                          </Button>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant={batch.status === "sent" ? "outline" : "default"}
+                                size="sm"
+                                disabled={sendingId === batch.id}
+                                data-testid={`button-send-payroll-${batch.id}`}
+                              >
+                                {sendingId === batch.id ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Send className="h-3 w-3 mr-1" />}
+                                {batch.status === "sent" ? `Re-send${(batch.exportVersion ?? 0) > 0 ? ` (v${(batch.exportVersion ?? 0) + 1})` : ""}` : "Send to Payroll Company"}
+                                <ChevronDown className="h-3 w-3 ml-1" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-72">
+                              <DropdownMenuLabel>Email directly</DropdownMenuLabel>
+                              <DropdownMenuItem onClick={() => openEmailDialog(batch.id)} data-testid={`menu-send-email-${batch.id}`}>
+                                <Mail className="h-3.5 w-3.5 mr-2" />
+                                Email to payroll company…
+                                <span className="ml-auto text-xs text-muted-foreground">marks sent</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuLabel>Download &amp; send manually</DropdownMenuLabel>
+                              <DropdownMenuItem onClick={() => doSend(batch.id, { deliver: "download", markSent: false })} data-testid={`menu-send-download-${batch.id}`}>
+                                <Download className="h-3.5 w-3.5 mr-2" />
+                                Download report(s)
+                                <span className="ml-auto text-xs text-muted-foreground">no status change</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => doSend(batch.id, { deliver: "download", markSent: true })} data-testid={`menu-send-download-mark-${batch.id}`}>
+                                <Send className="h-3.5 w-3.5 mr-2" />
+                                Download &amp; mark as sent
+                                <span className="ml-auto text-xs text-muted-foreground">marks sent</span>
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         )}
                         {(batch.status === "locked" || batch.status === "sent") && (
                           <Button variant="outline" size="sm" onClick={() => reopenMutation.mutate(batch.id)} disabled={reopenMutation.isPending} data-testid={`button-reopen-${batch.id}`}>
@@ -732,6 +821,87 @@ export default function PayrollPrepPage() {
         </CardContent>
       </Card>
 
+      <Dialog open={!!sendDialog} onOpenChange={(open) => { if (!open) { setSendDialog(null); setPayingCompanies(null); } }}>
+        <DialogContent className="max-w-lg" data-testid="dialog-send-email">
+          <DialogHeader>
+            <DialogTitle>Email reports to payroll companies</DialogTitle>
+            <DialogDescription>
+              Each selected company gets its own report as a CSV attachment, sent to the email on its profile in Settings → Companies. Sending marks this batch as sent.
+            </DialogDescription>
+          </DialogHeader>
+          {payingBusy ? (
+            <div className="flex items-center justify-center py-8 text-muted-foreground">
+              <Loader2 className="h-4 w-4 mr-2 animate-spin" /> Loading payroll companies…
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {(payingCompanies ?? []).length === 0 && (
+                <p className="text-sm text-muted-foreground">No payroll companies found in this batch.</p>
+              )}
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-muted-foreground">{selectedCompanyIds.size} selected</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    const eligible = (payingCompanies ?? []).filter((c) => c.companyId && c.email).map((c) => c.companyId as string);
+                    setSelectedCompanyIds((prev) => prev.size === eligible.length ? new Set() : new Set(eligible));
+                  }}
+                  data-testid="button-send-email-selectall"
+                >
+                  {selectedCompanyIds.size === (payingCompanies ?? []).filter((c) => c.companyId && c.email).length && selectedCompanyIds.size > 0 ? "Clear all" : "Select all with email"}
+                </Button>
+              </div>
+              <div className="space-y-1 max-h-72 overflow-y-auto">
+                {(payingCompanies ?? []).map((c) => {
+                  const hasEmail = !!(c.companyId && c.email);
+                  const checked = c.companyId ? selectedCompanyIds.has(c.companyId) : false;
+                  return (
+                    <label
+                      key={c.companyId ?? c.name}
+                      className={`flex items-center gap-3 rounded-md border p-2 ${hasEmail ? "cursor-pointer hover-elevate" : "opacity-60"}`}
+                      data-testid={`row-send-company-${c.companyId ?? "none"}`}
+                    >
+                      <Checkbox
+                        checked={checked}
+                        disabled={!hasEmail}
+                        onCheckedChange={(v) => {
+                          if (!c.companyId) return;
+                          setSelectedCompanyIds((prev) => {
+                            const next = new Set(prev);
+                            if (v) next.add(c.companyId as string); else next.delete(c.companyId as string);
+                            return next;
+                          });
+                        }}
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="font-medium truncate">{c.name}</div>
+                        <div className="text-xs text-muted-foreground truncate">
+                          {hasEmail ? c.email : (c.companyId ? "No email on file — add one in Settings → Companies" : "Not a configured payroll company")}
+                        </div>
+                      </div>
+                      <span className="text-xs text-muted-foreground whitespace-nowrap">{c.employeeCount} {c.employeeCount === 1 ? "person" : "people"}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setSendDialog(null); setPayingCompanies(null); }} data-testid="button-send-email-cancel">Cancel</Button>
+            <Button
+              onClick={() => { if (sendDialog) doSend(sendDialog.batchId, { deliver: "email", companyIds: Array.from(selectedCompanyIds) }); }}
+              disabled={selectedCompanyIds.size === 0 || (sendDialog ? sendingId === sendDialog.batchId : false)}
+              data-testid="button-send-email-confirm"
+            >
+              {sendDialog && sendingId === sendDialog.batchId ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Mail className="h-4 w-4 mr-2" />}
+              Email {selectedCompanyIds.size} {selectedCompanyIds.size === 1 ? "company" : "companies"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <AlertDialog open={!!sendAdjWarn} onOpenChange={(open) => !open && setSendAdjWarn(null)}>
         <AlertDialogContent data-testid="dialog-send-adjustments-warning">
           <AlertDialogHeader>
@@ -744,7 +914,7 @@ export default function PayrollPrepPage() {
           <AlertDialogFooter>
             <AlertDialogCancel data-testid="button-send-adj-review">Close &amp; review</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => { if (sendAdjWarn) doSend(sendAdjWarn.id, true); }}
+              onClick={() => { if (sendAdjWarn) doSend(sendAdjWarn.id, { ...sendAdjWarn.opts, acknowledgeAdjustments: true }); }}
               data-testid="button-send-adj-anyway"
             >
               Send anyway

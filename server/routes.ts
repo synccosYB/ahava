@@ -12923,6 +12923,13 @@ export async function registerRoutes(
     splitByLocation: z.boolean().optional(),
     acknowledgeDrift: z.boolean().optional(),
     acknowledgeAdjustments: z.boolean().optional(),
+    // Delivery mode: "download" returns the report file(s); "email" sends each
+    // paying company its report by email. Default "download" (back-compat).
+    deliver: z.enum(["download", "email"]).optional(),
+    // Download only: whether to also mark the batch SENT. Email always marks sent.
+    markSent: z.boolean().optional(),
+    // Restrict to specific paying companies (by company id); omit for all.
+    companyIds: z.array(z.string()).optional(),
   });
   app.post("/api/payroll/exports/:id/send-to-payroll", requireAuth, requirePermission("payroll.manage"), async (req: any, res) => {
     try {
@@ -12975,19 +12982,24 @@ export async function registerRoutes(
       const sanitize = (s: string) => (s || "report").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "report";
 
       // Group employees into (payroll company [+ location]) buckets.
-      type Bucket = { company: string; location: string | null; employees: typeof report.employees };
+      type Bucket = { company: string; companyId: string | null; location: string | null; employees: typeof report.employees };
       const buckets = new Map<string, Bucket>();
       for (const e of report.employees) {
         const company = e.payrollCompany || "No paying company";
         const loc = splitByLocation ? locationFor(e.employeeId).name : null;
         const key = `${company}__${loc ?? ""}`;
         let b = buckets.get(key);
-        if (!b) { b = { company, location: loc, employees: [] }; buckets.set(key, b); }
+        if (!b) { b = { company, companyId: e.payrollCompanyId, location: loc, employees: [] }; buckets.set(key, b); }
         b.employees.push(e);
       }
 
+      // Delivery mode + optional company filter.
+      const deliver = parsed.data.deliver ?? "download";
+      const companyFilter = parsed.data.companyIds && parsed.data.companyIds.length ? new Set(parsed.data.companyIds) : null;
+
       const nextVersion = (exp.exportVersion ?? 0) + 1;
       const files = Array.from(buckets.values())
+        .filter((b) => !companyFilter || (b.companyId != null && companyFilter.has(b.companyId)))
         .sort((a, b) => (a.company + (a.location ?? "")).localeCompare(b.company + (b.location ?? "")))
         .map((b) => {
           const title = b.location
@@ -12999,11 +13011,50 @@ export async function registerRoutes(
           if (nextVersion > 1) namePieces.push(`v${nextVersion}`);
           return {
             payrollCompany: b.company,
+            companyId: b.companyId,
             location: b.location,
             filename: `payroll_${namePieces.join("_")}.csv`,
             content: formatSummaryCsv(b.employees, periodLabel, title),
           };
         });
+
+      if (files.length === 0) {
+        return res.status(400).json({ message: "No matching paying companies to send." });
+      }
+
+      // EMAIL delivery: send each paying company its report as a CSV attachment.
+      let emailResults: Array<{ payrollCompany: string; to: string | null; ok: boolean; error?: string }> | undefined;
+      if (deliver === "email") {
+        const { sendEmail, getEmailServiceStatus } = await import("./services/email");
+        if (!getEmailServiceStatus().configured) {
+          return res.status(400).json({ message: "Email is not configured yet (set RESEND_API_KEY + from-address)." });
+        }
+        const companies = await storage.getAllCompanies();
+        const emailById = new Map(companies.map((c) => [c.id, c.email]));
+        emailResults = [];
+        for (const f of files) {
+          const to = f.companyId ? (emailById.get(f.companyId) || null) : null;
+          if (!to) {
+            emailResults.push({ payrollCompany: f.payrollCompany, to: null, ok: false, error: "No email on file for this payroll company (set it in Settings → Companies)." });
+            continue;
+          }
+          const subject = `Payroll handoff — ${f.payrollCompany} — ${exp.startDate} to ${exp.endDate}`;
+          const body = `Attached is the payroll report for ${f.payrollCompany}, pay period ${exp.startDate} to ${exp.endDate}${f.location ? ` (${f.location})` : ""}.`;
+          const r = await sendEmail({ to, subject, text: body, html: `<p>${body}</p>`, attachments: [{ filename: f.filename, content: f.content, contentType: "text/csv" }] });
+          emailResults.push({ payrollCompany: f.payrollCompany, to, ok: r.ok, error: r.ok ? undefined : r.error });
+        }
+        if (!emailResults.some((r) => r.ok)) {
+          return res.status(400).json({ message: "No reports were emailed — check the payroll companies' email addresses.", emailResults });
+        }
+      }
+
+      // Whether this action finalizes the batch: email always does; a plain
+      // download does so only when markSent is requested.
+      const shouldMarkSent = deliver === "email" || parsed.data.markSent === true;
+      if (!shouldMarkSent) {
+        // Plain preview download — return the files, change nothing.
+        return res.json({ version: exp.exportVersion ?? 0, files, delivered: "download", marked: false });
+      }
 
       // Mark the batch sent + bump the version + clear the "changed" flag.
       await storage.updatePayrollExport(exp.id, {
@@ -13054,10 +13105,48 @@ export async function registerRoutes(
         ),
       );
 
-      res.json({ version: nextVersion, files });
+      res.json({ version: nextVersion, files, delivered: deliver, marked: true, emailResults });
     } catch (error) {
       console.error("Error sending payroll to company:", error);
       handleRouteError(res, error, "Failed to send payroll to company");
+    }
+  });
+
+  // Paying companies represented in a batch, for the Send-to-Payroll dropdown.
+  // Returns each company with its on-file email + how many employees it pays, so
+  // the UI can offer "email directly" and flag companies missing an address.
+  app.get("/api/payroll/exports/:id/paying-companies", requireAuth, requirePermission("payroll.view_all"), async (req: any, res) => {
+    try {
+      const exp = await storage.getPayrollExport(String(req.params.id));
+      if (!exp) return res.status(404).json({ message: "Payroll export not found" });
+      const report = await buildPayrollReport(exp.id, { includeSuperAdmin: isSuperAdmin(req) });
+      if (!report) return res.status(404).json({ message: "Payroll export not found" });
+
+      const companies = await storage.getAllCompanies();
+      const byId = new Map(companies.map((c) => [c.id, c]));
+
+      // Count employees per payroll company id (null id → "No paying company").
+      const counts = new Map<string, { companyId: string | null; name: string; employeeCount: number }>();
+      for (const e of report.employees) {
+        const id = e.payrollCompanyId ?? null;
+        const key = id ?? "__none__";
+        const name = id ? (byId.get(id)?.name ?? e.payrollCompany ?? "Unknown company") : (e.payrollCompany || "No paying company");
+        const cur = counts.get(key);
+        if (cur) cur.employeeCount += 1;
+        else counts.set(key, { companyId: id, name, employeeCount: 1 });
+      }
+
+      const result = Array.from(counts.values())
+        .map((c) => ({
+          ...c,
+          email: c.companyId ? (byId.get(c.companyId)?.email ?? null) : null,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      res.json(result);
+    } catch (error) {
+      console.error("Error listing paying companies:", error);
+      handleRouteError(res, error, "Failed to list paying companies");
     }
   });
 

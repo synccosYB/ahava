@@ -6,11 +6,19 @@ export interface EmailServiceStatus {
   reason?: string;
 }
 
+export interface EmailAttachment {
+  filename: string;
+  /** Raw UTF-8 content (e.g. a CSV); base64-encoded for Resend by the sender. */
+  content: string;
+  contentType?: string;
+}
+
 export interface EmailMessage {
   to: string;
   subject: string;
   text: string;
   html: string;
+  attachments?: EmailAttachment[];
 }
 
 export interface SendResult {
@@ -134,6 +142,15 @@ async function sendViaResend(msg: EmailMessage): Promise<SendResult> {
         subject: msg.subject,
         text: msg.text,
         html: msg.html,
+        ...(msg.attachments && msg.attachments.length
+          ? {
+              attachments: msg.attachments.map((a) => ({
+                filename: a.filename,
+                content: Buffer.from(a.content, "utf-8").toString("base64"),
+                ...(a.contentType ? { content_type: a.contentType } : {}),
+              })),
+            }
+          : {}),
       }),
     });
     if (!res.ok) {
