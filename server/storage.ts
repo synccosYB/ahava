@@ -97,6 +97,9 @@ import {
   payrollExportVersions,
   type PayrollExportVersion,
   type InsertPayrollExportVersion,
+  payrollReportIds,
+  type PayrollReportId,
+  payrollIdSequences,
   payrollBatchDefaults,
   type PayrollBatchDefaults,
   payrollBatchRecords,
@@ -649,6 +652,23 @@ export interface IStorage {
   // Export/send version log (auditable "Exported ×N" history).
   addPayrollExportVersion(data: InsertPayrollExportVersion): Promise<PayrollExportVersion>;
   getPayrollExportVersions(exportId: string): Promise<PayrollExportVersion[]>;
+
+  // Human-readable Payroll IDs, assigned per report slice at send time.
+  getPayrollReportIds(exportId: string): Promise<PayrollReportId[]>;
+  // Lookup-or-assign the stable Payroll ID for one report slice. Reuses the
+  // existing ID (idempotent on re-send); otherwise bumps the per-year sequence
+  // and inserts a new row. `code` is computed from the sequence + labels.
+  assignPayrollReportId(args: {
+    payrollExportId: string;
+    sliceKey: string;
+    companyId: string | null;
+    companyLabel: string;
+    locationLabel: string | null;
+    assignedBy?: string | null;
+    // Renders the human code from the freshly-assigned sequence + year. Supplied
+    // by the caller so storage stays decoupled from the report formatter.
+    makeCode: (seq: number, year: number) => string;
+  }): Promise<PayrollReportId>;
 
   // Saved batch defaults (org-wide singleton): usual location(s) + report split.
   getPayrollBatchDefaults(): Promise<{ locationIds: string[]; reportSplitByLocation: boolean }>;
@@ -3782,6 +3802,56 @@ export class DatabaseStorage implements IStorage {
     return db.select().from(payrollExportVersions)
       .where(eq(payrollExportVersions.payrollExportId, exportId))
       .orderBy(payrollExportVersions.version);
+  }
+
+  async getPayrollReportIds(exportId: string): Promise<PayrollReportId[]> {
+    return db.select().from(payrollReportIds)
+      .where(eq(payrollReportIds.payrollExportId, exportId))
+      .orderBy(payrollReportIds.seq);
+  }
+
+  async assignPayrollReportId(args: {
+    payrollExportId: string;
+    sliceKey: string;
+    companyId: string | null;
+    companyLabel: string;
+    locationLabel: string | null;
+    assignedBy?: string | null;
+    makeCode: (seq: number, year: number) => string;
+  }): Promise<PayrollReportId> {
+    // Reuse the existing ID for this slice (idempotent on re-send).
+    const [existing] = await db.select().from(payrollReportIds)
+      .where(and(
+        eq(payrollReportIds.payrollExportId, args.payrollExportId),
+        eq(payrollReportIds.sliceKey, args.sliceKey),
+      ));
+    if (existing) return existing;
+
+    const year = new Date().getFullYear();
+    // Atomically bump the per-year counter (creates the year row on first use).
+    const bumped = await db.execute(sql`
+      INSERT INTO ${payrollIdSequences} ("year", "last_seq")
+      VALUES (${year}, 1)
+      ON CONFLICT ("year") DO UPDATE SET "last_seq" = ${payrollIdSequences.lastSeq} + 1
+      RETURNING "last_seq"
+    `);
+    const bumpedRows = ((bumped as any).rows ?? bumped) as Array<{ last_seq: number }>;
+    const seq = Number(bumpedRows?.[0]?.last_seq ?? 0);
+    if (!seq) throw new Error("Failed to assign payroll ID sequence");
+    const code = args.makeCode(seq, year);
+
+    const [created] = await db.insert(payrollReportIds).values({
+      payrollExportId: args.payrollExportId,
+      payrollId: code,
+      seq,
+      seqYear: year,
+      sliceKey: args.sliceKey,
+      companyId: args.companyId,
+      companyLabel: args.companyLabel,
+      locationLabel: args.locationLabel,
+      assignedBy: args.assignedBy ?? null,
+    }).returning();
+    return created;
   }
 
   async getPayrollBatchDefaults(): Promise<{ locationIds: string[]; reportSplitByLocation: boolean }> {
