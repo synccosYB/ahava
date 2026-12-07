@@ -288,8 +288,12 @@ export function CompaniesManager() {
                   type="email"
                   value={form.email}
                   onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  placeholder="payroll@company.com"
                   data-testid="input-company-email"
                 />
+                <p className="text-xs text-muted-foreground mt-1">
+                  Where "Send to Payroll Company → Email" delivers this company's report.
+                </p>
               </div>
               <div>
                 <Label>Phone</Label>

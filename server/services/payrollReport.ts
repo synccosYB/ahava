@@ -28,6 +28,7 @@ export type PayrollReportDay = {
   clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
+  payrollCompanyId: string | null;
   payee: string;
   payeeMemo: string;
   amount: number;
@@ -53,6 +54,7 @@ export type PayrollReportEmployee = {
   clockNumber: string;
   taxClassification: string;
   payrollCompany: string;
+  payrollCompanyId: string | null;
   payee: string;
   payeeMemo: string;
   department: string;
@@ -250,6 +252,7 @@ export async function buildPayrollReport(
     const clockNumber = profile?.employeeNumber || "";
     const schedules = await getSchedules(r.employeeId);
     const payrollCompany = await getPayrollCompanyName(r, profile);
+    const payrollCompanyId = r.payrollCompanyId ?? profile?.payrollCompanyId ?? null;
 
     // Prefer the rate frozen on the record; fall back to the live profile for
     // legacy rows so historical exports never drift.
@@ -322,6 +325,7 @@ export async function buildPayrollReport(
         clockNumber,
         taxClassification: rowTaxClassification,
         payrollCompany,
+        payrollCompanyId,
         payee: rowPayee,
         payeeMemo: rowPayeeMemo,
         amount,
@@ -356,6 +360,7 @@ export async function buildPayrollReport(
       clockNumber: first.clockNumber,
       taxClassification: first.taxClassification,
       payrollCompany: first.payrollCompany,
+      payrollCompanyId: first.payrollCompanyId,
       payee: first.payee,
       payeeMemo: first.payeeMemo,
       department: first.department,
