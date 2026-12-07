@@ -549,7 +549,7 @@ export default function PayrollPrepPage() {
   const reviewBatch = driftReviewId ? batches.find((b) => b.id === driftReviewId) : null;
 
   return (
-    <div className="max-w-6xl space-y-6" data-testid="payroll-prep-page">
+    <div className="w-full space-y-6" data-testid="payroll-prep-page">
       <PageHeader
         title="Payroll Prep"
         subtitle="Create, validate, and export payroll batches"
