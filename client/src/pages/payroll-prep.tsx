@@ -41,6 +41,9 @@ type EnrichedPayrollExport = PayrollExport & {
   totalBonusAmount: number;
   totalBonusHours: number;
   employeeCount: number;
+  // Human-readable Payroll IDs assigned when this batch was sent (one per
+  // report file: paying company × location slice). Empty until sent.
+  payrollIds: { payrollId: string; companyLabel: string; locationLabel: string | null }[];
 };
 
 type EnrichedBatchRecord = PayrollBatchRecord & { employeeName: string };
@@ -464,9 +467,10 @@ export default function PayrollPrepPage() {
         version: number;
         marked?: boolean;
         delivered?: string;
-        files: Array<{ filename: string; content: string }>;
+        files: Array<{ filename: string; content: string; payrollId?: string | null }>;
         emailResults?: Array<{ payrollCompany: string; to: string | null; ok: boolean; error?: string }>;
       };
+      const assignedIds = (data.files ?? []).map((f) => f.payrollId).filter((x): x is string => !!x);
 
       if (deliver === "download") {
         (data.files ?? []).forEach((f, i) => {
@@ -491,13 +495,17 @@ export default function PayrollPrepPage() {
         const failed = (data.emailResults ?? []).filter((r) => !r.ok);
         toast({
           title: failed.length ? `Emailed ${ok}, ${failed.length} failed` : `Emailed ${ok} payroll ${ok === 1 ? "company" : "companies"}`,
-          description: failed.length ? failed.map((f) => `${f.payrollCompany}: ${f.error ?? "failed"}`).join(" · ") : `Batch marked sent · export v${data.version}`,
+          description: failed.length
+            ? failed.map((f) => `${f.payrollCompany}: ${f.error ?? "failed"}`).join(" · ")
+            : `${assignedIds.length ? `Payroll ID ${assignedIds.join(", ")} · ` : ""}batch marked sent · export v${data.version}`,
           variant: failed.length ? "destructive" : undefined,
         });
       } else {
         toast({
           title: data.marked ? "Sent to payroll company" : "Reports downloaded",
-          description: `${data.files?.length ?? 0} report(s) downloaded${data.marked ? ` · batch marked sent · export v${data.version}` : " · batch not marked sent"}`,
+          description: data.marked
+            ? `${assignedIds.length ? `Payroll ID ${assignedIds.join(", ")} · ` : ""}${data.files?.length ?? 0} report(s) downloaded · batch marked sent · export v${data.version}`
+            : `${data.files?.length ?? 0} report(s) downloaded · batch not marked sent`,
         });
       }
     } catch (err) {
@@ -681,6 +689,19 @@ export default function PayrollPrepPage() {
                   <TableRow key={batch.id} data-testid={`row-batch-${batch.id}`}>
                     <TableCell className="font-medium" data-testid={`text-batch-period-${batch.id}`}>
                       {formatDateRange(batch.startDate, batch.endDate)}
+                      {batch.payrollIds && batch.payrollIds.length > 0 && (
+                        <div className="mt-1 flex flex-col gap-0.5" data-testid={`text-batch-payroll-ids-${batch.id}`}>
+                          {batch.payrollIds.map((p) => (
+                            <span
+                              key={p.payrollId}
+                              className="inline-flex w-fit items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-normal text-muted-foreground"
+                              title={`${p.companyLabel}${p.locationLabel ? ` · ${p.locationLabel}` : ""}`}
+                            >
+                              {p.payrollId}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="tabular-nums" data-testid={`text-batch-employees-${batch.id}`}>{batch.employeeCount}</TableCell>
                     <TableCell className="tabular-nums" data-testid={`text-batch-hours-${batch.id}`}>{formatHoursMinutes(batch.totalHours)}</TableCell>

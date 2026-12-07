@@ -20,7 +20,7 @@ import { loadPolicyResolutionContext, getEffectivePolicy, getApplicablePolicies,
 import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDailyHours, computeWeeklyHours, computeSplitPay, computeGrossPay, round2, type PayCalcPolicy } from "./payrollEngine";
 import { getAllowedPunchSources, isPunchSourceAllowed, punchSourceBlockedMessage } from "@shared/punchSources";
 import { buildEmployeeTimesheet } from "./timesheetService";
-import { buildPayrollReport, formatSummaryCsv, formatDetailedCsv, splitReportEmployees, type ReportSplitDimension } from "./services/payrollReport";
+import { buildPayrollReport, formatSummaryCsv, formatDetailedCsv, splitReportEmployees, formatPayrollIdCode, type ReportSplitDimension } from "./services/payrollReport";
 import { parseCsv, formatRoundtripSummaryCsv, formatRoundtripDetailedCsv, diffSummary, diffDetailed } from "./services/payrollReimport";
 import { getLedgerForEmployee, getLedgerForEmployees, getPersistedHoursRollup, summarizeLedger, recomputeLedger } from "./attendanceLedger";
 import { validatePunchIntegrity, type ExistingPunchForValidation, type PunchValidationResult } from "./punchValidation";
@@ -11278,6 +11278,7 @@ export async function registerRoutes(
       const profileCache = new Map<string, Awaited<ReturnType<typeof storage.getEmploymentProfile>> | null>();
       const enriched = await Promise.all(exports.map(async (exp) => {
         const records = await storage.getPayrollBatchRecords(exp.id);
+        const payrollIds = await storage.getPayrollReportIds(exp.id);
         let totalHours = 0;
         let totalOvertimeHours = 0;
         let totalEstimatedPay = 0;
@@ -11314,6 +11315,11 @@ export async function registerRoutes(
           totalBonusAmount: Math.round(totalBonusAmount * 100) / 100,
           totalBonusHours: Math.round(totalBonusHours * 100) / 100,
           employeeCount: employeeIds.size,
+          payrollIds: payrollIds.map((p) => ({
+            payrollId: p.payrollId,
+            companyLabel: p.companyLabel,
+            locationLabel: p.locationLabel,
+          })),
         };
       }));
 
@@ -12996,30 +13002,62 @@ export async function registerRoutes(
       // Delivery mode + optional company filter.
       const deliver = parsed.data.deliver ?? "download";
       const companyFilter = parsed.data.companyIds && parsed.data.companyIds.length ? new Set(parsed.data.companyIds) : null;
+      // Whether this action finalizes the batch (email always does; a plain
+      // download does so only when markSent is requested). Payroll IDs are
+      // assigned only when the batch is actually finalized.
+      const shouldMarkSent = deliver === "email" || parsed.data.markSent === true;
 
       const nextVersion = (exp.exportVersion ?? 0) + 1;
-      const files = Array.from(buckets.values())
+      const orderedBuckets = Array.from(buckets.values())
         .filter((b) => !companyFilter || (b.companyId != null && companyFilter.has(b.companyId)))
-        .sort((a, b) => (a.company + (a.location ?? "")).localeCompare(b.company + (b.location ?? "")))
-        .map((b) => {
-          const title = b.location
-            ? `Payroll handoff — ${b.company} — ${b.location} (v${nextVersion})`
-            : `Payroll handoff — ${b.company} (v${nextVersion})`;
-          const namePieces = [sanitize(b.company)];
-          if (b.location) namePieces.push(sanitize(b.location));
-          namePieces.push(`${exp.startDate}_to_${exp.endDate}`);
-          if (nextVersion > 1) namePieces.push(`v${nextVersion}`);
-          return {
-            payrollCompany: b.company,
-            companyId: b.companyId,
-            location: b.location,
-            filename: `payroll_${namePieces.join("_")}.csv`,
-            content: formatSummaryCsv(b.employees, periodLabel, title),
-          };
-        });
+        .sort((a, b) => (a.company + (a.location ?? "")).localeCompare(b.company + (b.location ?? "")));
 
-      if (files.length === 0) {
+      if (orderedBuckets.length === 0) {
         return res.status(400).json({ message: "No matching paying companies to send." });
+      }
+
+      // Build one file per bucket, assigning (or reusing) a Payroll ID when the
+      // batch is being finalized. IDs are assigned in display order so the
+      // sequence numbers line up with the files.
+      const files: Array<{
+        payrollCompany: string;
+        companyId: string | null;
+        location: string | null;
+        payrollId: string | null;
+        filename: string;
+        content: string;
+      }> = [];
+      for (const b of orderedBuckets) {
+        const sliceKey = `${b.companyId ?? "none"}__${b.location ?? ""}`;
+        let payrollId: string | null = null;
+        if (shouldMarkSent) {
+          const assigned = await storage.assignPayrollReportId({
+            payrollExportId: exp.id,
+            sliceKey,
+            companyId: b.companyId,
+            companyLabel: b.company,
+            locationLabel: b.location,
+            assignedBy: adminUser.id,
+            makeCode: (seq, year) => formatPayrollIdCode({ year, seq, locationLabel: b.location, companyLabel: b.company }),
+          });
+          payrollId = assigned.payrollId;
+        }
+        const idPrefix = payrollId ? `Payroll ID: ${payrollId}  ·  ` : "";
+        const title = b.location
+          ? `${idPrefix}Payroll handoff — ${b.company} — ${b.location} (v${nextVersion})`
+          : `${idPrefix}Payroll handoff — ${b.company} (v${nextVersion})`;
+        const namePieces = payrollId ? [sanitize(payrollId)] : [sanitize(b.company)];
+        if (!payrollId && b.location) namePieces.push(sanitize(b.location));
+        namePieces.push(`${exp.startDate}_to_${exp.endDate}`);
+        if (nextVersion > 1) namePieces.push(`v${nextVersion}`);
+        files.push({
+          payrollCompany: b.company,
+          companyId: b.companyId,
+          location: b.location,
+          payrollId,
+          filename: `payroll_${namePieces.join("_")}.csv`,
+          content: formatSummaryCsv(b.employees, periodLabel, title),
+        });
       }
 
       // EMAIL delivery: send each paying company its report as a CSV attachment.
@@ -13038,9 +13076,10 @@ export async function registerRoutes(
             emailResults.push({ payrollCompany: f.payrollCompany, to: null, ok: false, error: "No email on file for this payroll company (set it in Settings → Companies)." });
             continue;
           }
-          const subject = `Payroll handoff — ${f.payrollCompany} — ${exp.startDate} to ${exp.endDate}`;
-          const body = `Attached is the payroll report for ${f.payrollCompany}, pay period ${exp.startDate} to ${exp.endDate}${f.location ? ` (${f.location})` : ""}.`;
-          const r = await sendEmail({ to, subject, text: body, html: `<p>${body}</p>`, attachments: [{ filename: f.filename, content: f.content, contentType: "text/csv" }] });
+          const idTag = f.payrollId ? `[${f.payrollId}] ` : "";
+          const subject = `${idTag}Payroll handoff — ${f.payrollCompany} — ${exp.startDate} to ${exp.endDate}`;
+          const body = `Attached is the payroll report for ${f.payrollCompany}, pay period ${exp.startDate} to ${exp.endDate}${f.location ? ` (${f.location})` : ""}.${f.payrollId ? `\n\nPayroll ID: ${f.payrollId}` : ""}`;
+          const r = await sendEmail({ to, subject, text: body, html: `<p>${body.replace(/\n/g, "<br>")}</p>`, attachments: [{ filename: f.filename, content: f.content, contentType: "text/csv" }] });
           emailResults.push({ payrollCompany: f.payrollCompany, to, ok: r.ok, error: r.ok ? undefined : r.error });
         }
         if (!emailResults.some((r) => r.ok)) {
@@ -13048,11 +13087,9 @@ export async function registerRoutes(
         }
       }
 
-      // Whether this action finalizes the batch: email always does; a plain
-      // download does so only when markSent is requested.
-      const shouldMarkSent = deliver === "email" || parsed.data.markSent === true;
       if (!shouldMarkSent) {
-        // Plain preview download — return the files, change nothing.
+        // Plain preview download — return the files, change nothing (and no
+        // Payroll IDs are assigned until the batch is actually sent).
         return res.json({ version: exp.exportVersion ?? 0, files, delivered: "download", marked: false });
       }
 

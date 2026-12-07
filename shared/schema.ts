@@ -1355,6 +1355,44 @@ export const insertPayrollExportVersionSchema = createInsertSchema(payrollExport
 export type InsertPayrollExportVersion = z.infer<typeof insertPayrollExportVersionSchema>;
 export type PayrollExportVersion = typeof payrollExportVersions.$inferSelect;
 
+// Human-readable Payroll IDs, assigned when a batch is sent to its payroll
+// company. One ID per report FILE — i.e. per (batch, paying company, location
+// slice) — so a batch that sends three companies produces three IDs. The code
+// is PR-{year}-{seq}-{LOCATION}-{PAYINGCOMPANY}; `seq` is a per-year counter
+// (see payrollIdSequences). The ID is stable across re-sends of the same slice
+// (keyed by sliceKey), so re-exporting a payroll keeps its number.
+export const payrollReportIds = pgTable("payroll_report_ids", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  payrollExportId: varchar("payroll_export_id").notNull().references(() => payrollExports.id, { onDelete: "cascade" }),
+  // The rendered human code, e.g. "PR-2026-0001-SUMNER-BCM".
+  payrollId: varchar("payroll_id", { length: 120 }).notNull(),
+  // The numeric sequence and its year (the two together are globally unique).
+  seq: integer("seq").notNull(),
+  seqYear: integer("seq_year").notNull(),
+  // Deterministic slice key within a batch: `${companyId|none}__${locationLabel}`.
+  // Drives the "same slice → same ID" idempotency on re-send.
+  sliceKey: varchar("slice_key", { length: 420 }).notNull(),
+  companyId: varchar("company_id").references(() => companies.id),
+  companyLabel: varchar("company_label", { length: 200 }).notNull(),
+  // The location slice this report covered (null = all locations / not split).
+  locationLabel: varchar("location_label", { length: 200 }),
+  assignedAt: timestamp("assigned_at").defaultNow(),
+  assignedBy: varchar("assigned_by").references(() => users.id),
+}, (t) => ({
+  exportIdx: index("payroll_report_ids_export_idx").on(t.payrollExportId),
+  sliceUnique: uniqueIndex("payroll_report_ids_slice_unique").on(t.payrollExportId, t.sliceKey),
+  yearSeqUnique: uniqueIndex("payroll_report_ids_year_seq_unique").on(t.seqYear, t.seq),
+}));
+export type PayrollReportId = typeof payrollReportIds.$inferSelect;
+
+// Per-year sequence counter for Payroll IDs. One row per calendar year; the
+// counter is bumped atomically each time a brand-new report slice is numbered.
+export const payrollIdSequences = pgTable("payroll_id_sequences", {
+  year: integer("year").primaryKey(),
+  lastSeq: integer("last_seq").default(0).notNull(),
+});
+export type PayrollIdSequence = typeof payrollIdSequences.$inferSelect;
+
 // Saved batch defaults (org-wide singleton, keyed by scope). Remembers which
 // location(s) the admin usually batches and whether each payroll company gets
 // one combined report across locations or a separate report per location.
