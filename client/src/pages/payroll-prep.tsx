@@ -986,7 +986,7 @@ export default function PayrollPrepPage() {
             <DialogDescription>
               {reimport?.format === "detailed"
                 ? "Each changed day will overwrite that day's hours."
-                : "Each change adds a +/- adjustment to the employee's total."}
+                : "Edit either the Adjust Hours / Adjust $ columns (a +/- delta) or the Current Hours / Current Amount total directly — both are picked up."}
               {" "}Nothing is applied until you click Apply.
             </DialogDescription>
           </DialogHeader>
@@ -1026,7 +1026,10 @@ export default function PayrollPrepPage() {
                         {changed.map((c, i) => (
                           <TableRow key={i} data-testid={`row-reimport-change-${i}`}>
                             <TableCell className="text-sm tabular-nums">{c.clockNumber}</TableCell>
-                            <TableCell className="text-sm">{c.name}</TableCell>
+                            <TableCell className="text-sm">
+                              {c.name}
+                              {c.note && <div className="text-[11px] text-muted-foreground">{c.note}</div>}
+                            </TableCell>
                             {reimport.format === "detailed" && <TableCell className="text-sm tabular-nums">{c.date}</TableCell>}
                             <TableCell className="text-sm text-right tabular-nums">
                               {formatHoursMinutes(c.oldHours)} <ArrowRight className="inline h-3 w-3" /> <strong>{formatHoursMinutes(c.newHours)}</strong>
