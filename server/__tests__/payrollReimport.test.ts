@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseCsv, parseNum,
+  parseCsv, parseUploadedCsv, parseNum,
   formatRoundtripSummaryCsv, formatRoundtripDetailedCsv,
   diffSummary, diffDetailed,
 } from "../services/payrollReimport";
@@ -73,6 +73,67 @@ test("diffSummary: flat $ delta, unknown clock, and unchanged row", () => {
   assert.equal(byClock["100"].status, "changed");
   assert.equal(byClock["100"].newAmount, 750);
   assert.equal(byClock["999"].status, "unknown");
+});
+
+test("diffSummary: edited CURRENT HOURS total (blank Adjust) → overwrite delta", () => {
+  // The common mistake: admin changes "Current Hours" 40→42 and leaves Adjust blank.
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    "100,Test Person,42,\"$800.00\",,\n",
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].adjustHours, 2);   // derived delta 42 - 40
+  assert.equal(changes[0].newHours, 42);
+  assert.equal(changes[0].newAmount, 840);    // 800 + 2*20
+  assert.match(changes[0].note ?? "", /Current column/);
+});
+
+test("diffSummary: edited CURRENT AMOUNT total (blank Adjust) → flat $ overwrite", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    "100,Test Person,40,\"$950.00\",,\n",
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].adjustHours, 0);
+  assert.equal(changes[0].adjustAmount, 150); // 950 - 800
+  assert.equal(changes[0].newAmount, 950);    // lands exactly on the typed total
+});
+
+test("diffSummary: Adjust columns WIN over an edited Current total", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    "100,Test Person,999,\"$999.00\",3,\n", // explicit +3h must win
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].adjustHours, 3);
+  assert.equal(changes[0].newHours, 43);
+});
+
+test("diffSummary: unchanged Current total stays unchanged", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    "100,Test Person,40,\"$800.00\",,\n",
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "unchanged");
+});
+
+test("parseUploadedCsv: strips BOM and auto-detects semicolon delimiter", () => {
+  const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
+  // Euro-locale Excel: BOM + semicolons + edited total.
+  const semi = "﻿Clock #;Employee Name;Current Hours;Current Amount;Adjust Hours;Adjust $\n" +
+    "100;Test Person;42;\"$800.00\";;\n";
+  const rows = parseUploadedCsv(semi);
+  const { headerOk, changes } = diffSummary(rows, employees);
+  assert.ok(headerOk, "semicolon header should be recognized");
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].newHours, 42);
 });
 
 test("diffSummary: non-numeric adjust → error row", () => {

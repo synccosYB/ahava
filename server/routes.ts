@@ -21,7 +21,7 @@ import { buildPayCalcPolicy, resolvePayCalcPolicy, splitDailyHours, summarizeDai
 import { getAllowedPunchSources, isPunchSourceAllowed, punchSourceBlockedMessage } from "@shared/punchSources";
 import { buildEmployeeTimesheet } from "./timesheetService";
 import { buildPayrollReport, formatSummaryCsv, formatDetailedCsv, splitReportEmployees, formatPayrollIdCode, type ReportSplitDimension } from "./services/payrollReport";
-import { parseCsv, formatRoundtripSummaryCsv, formatRoundtripDetailedCsv, diffSummary, diffDetailed } from "./services/payrollReimport";
+import { parseUploadedCsv, formatRoundtripSummaryCsv, formatRoundtripDetailedCsv, diffSummary, diffDetailed } from "./services/payrollReimport";
 import { getLedgerForEmployee, getLedgerForEmployees, getPersistedHoursRollup, summarizeLedger, recomputeLedger } from "./attendanceLedger";
 import { validatePunchIntegrity, type ExistingPunchForValidation, type PunchValidationResult } from "./punchValidation";
 import { importEmployeesFromBuffer } from "./services/employeeImport";
@@ -12714,7 +12714,7 @@ export async function registerRoutes(
       const report = await buildPayrollReport(String(req.params.id), { includeSuperAdmin: isSuperAdmin(req) });
       if (!report) return res.status(404).json({ message: "Payroll export not found" });
 
-      const rows = parseCsv(body.csv);
+      const rows = parseUploadedCsv(body.csv);
       const openForEdit = exp.status !== "sent" && exp.status !== "locked";
       if (format === "detailed") {
         const { changes, headerOk } = diffDetailed(rows, report.employees);
@@ -12751,7 +12751,7 @@ export async function registerRoutes(
       if (!report) return res.status(404).json({ message: "Payroll export not found" });
       const records = await storage.getPayrollBatchRecords(String(req.params.id));
       const adminUser = req.authUser as User;
-      const rows = parseCsv(body.csv);
+      const rows = parseUploadedCsv(body.csv);
 
       let applied = 0;
       const skipped: Array<{ clockNumber: string; date?: string; reason: string }> = [];
