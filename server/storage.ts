@@ -336,6 +336,9 @@ export interface UsersPageOptions {
   companyIds?: string[];
   taxClasses?: string[];
   certStatuses?: string[];
+  // Access-level (role) filter: match a user whose role is ANY of these (e.g.
+  // ["admin"], ["manager","employee"]). Undefined/empty = all roles.
+  roles?: string[];
   // Employment status filter: "active" = not deactivated, "inactive" =
   // deactivated, "all"/undefined = both. Defaults to all.
   status?: "all" | "active" | "inactive";
@@ -1095,6 +1098,9 @@ export class DatabaseStorage implements IStorage {
         }
       }
       conditions.push(sql`(${sql.join(parts, sql` or `)})` as SQL);
+    }
+    if (opts.roles && opts.roles.length > 0) {
+      conditions.push(sql`${users.role} in (${sql.join(opts.roles.map((r) => sql`${r}`), sql`, `)})` as SQL);
     }
     if (opts.excludeUserIds && opts.excludeUserIds.length > 0) {
       conditions.push(sql`${users.id} not in (${sql.join(opts.excludeUserIds.map((id) => sql`${id}`), sql`, `)})` as SQL);

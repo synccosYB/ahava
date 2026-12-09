@@ -100,6 +100,7 @@ type EmployeeFilterDefaults = {
   companyIds: string[];
   taxClasses: string[];
   certStatuses: string[];
+  roles: string[];
   status: EmployeeStatusFilter;
   sort: EmployeeSortOrder;
 };
@@ -118,6 +119,7 @@ function loadEmployeeDefaults(userId: string | undefined): EmployeeFilterDefault
       companyIds: arr(v.companyIds),
       taxClasses: arr(v.taxClasses),
       certStatuses: arr(v.certStatuses),
+      roles: arr(v.roles),
       status: EMPLOYEE_STATUS_FILTERS.includes(v.status as EmployeeStatusFilter) ? (v.status as EmployeeStatusFilter) : "all",
       sort: EMPLOYEE_SORT_ORDERS.includes(v.sort as EmployeeSortOrder) ? (v.sort as EmployeeSortOrder) : "name_asc",
     };
@@ -162,6 +164,9 @@ export default function EmployeesPage() {
   const [appliedTaxClasses, setAppliedTaxClasses] = useState<string[]>([]);
   const [draftCertStatuses, setDraftCertStatuses] = useState<string[]>([]);
   const [appliedCertStatuses, setAppliedCertStatuses] = useState<string[]>([]);
+  // Access level (role) filter — staged like the others.
+  const [draftRoles, setDraftRoles] = useState<string[]>([]);
+  const [appliedRoles, setAppliedRoles] = useState<string[]>([]);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   // Selection persists across pages, so we track the full user objects (not
   // just ids) — the bulk-delete dialog needs them and selected rows may live
@@ -222,6 +227,7 @@ export default function EmployeesPage() {
     setDraftCompanyIds(d.companyIds); setAppliedCompanyIds(d.companyIds);
     setDraftTaxClasses(d.taxClasses); setAppliedTaxClasses(d.taxClasses);
     setDraftCertStatuses(d.certStatuses); setAppliedCertStatuses(d.certStatuses);
+    setDraftRoles(d.roles); setAppliedRoles(d.roles);
     setStatusFilter(d.status);
     setSortOrder(d.sort);
   }, [currentUser?.id, initialDepartment]);
@@ -236,6 +242,7 @@ export default function EmployeesPage() {
           companyIds: appliedCompanyIds,
           taxClasses: appliedTaxClasses,
           certStatuses: appliedCertStatuses,
+          roles: appliedRoles,
           status: EMPLOYEE_STATUS_FILTERS.includes(statusFilter as EmployeeStatusFilter) ? (statusFilter as EmployeeStatusFilter) : "all",
           sort: sortOrder,
         } satisfies EmployeeFilterDefaults),
@@ -253,9 +260,10 @@ export default function EmployeesPage() {
   const appliedCompanyKey = appliedCompanyIds.join(",");
   const appliedTaxKey = appliedTaxClasses.join(",");
   const appliedCertKey = appliedCertStatuses.join(",");
+  const appliedRoleKey = appliedRoles.join(",");
   useEffect(() => {
     setPage(0);
-  }, [debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, statusFilter]);
+  }, [debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, appliedRoleKey, statusFilter]);
 
   const usersParams = new URLSearchParams();
   if (debouncedSearch) usersParams.set("search", debouncedSearch);
@@ -264,13 +272,14 @@ export default function EmployeesPage() {
   if (appliedCompanyIds.length) usersParams.set("companyIds", appliedCompanyKey);
   if (appliedTaxClasses.length) usersParams.set("taxClasses", appliedTaxKey);
   if (appliedCertStatuses.length) usersParams.set("certStatuses", appliedCertKey);
+  if (appliedRoles.length) usersParams.set("roles", appliedRoleKey);
   if (statusFilter !== "all") usersParams.set("status", statusFilter);
   usersParams.set("sort", sortOrder);
   usersParams.set("limit", String(pageSize));
   usersParams.set("offset", String(page * pageSize));
 
   const { data: usersPage, isLoading, isError } = useQuery<{ data: User[]; total: number; limit: number; offset: number }>({
-    queryKey: ["/api/users", debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, statusFilter, sortOrder, page, pageSize],
+    queryKey: ["/api/users", debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, appliedRoleKey, statusFilter, sortOrder, page, pageSize],
     queryFn: async ({ signal }) => {
       const res = await fetch(`/api/users?${usersParams}`, { credentials: "include", cache: "no-store", signal });
       if (!res.ok) throw new Error("Failed to fetch employees");
@@ -320,6 +329,7 @@ export default function EmployeesPage() {
   if (appliedCompanyIds.length) navParams.set("companyIds", appliedCompanyKey);
   if (appliedTaxClasses.length) navParams.set("taxClasses", appliedTaxKey);
   if (appliedCertStatuses.length) navParams.set("certStatuses", appliedCertKey);
+  if (appliedRoles.length) navParams.set("roles", appliedRoleKey);
   if (statusFilter !== "all") navParams.set("status", statusFilter);
   // Match the table's sort so Prev/Next step through the list in the SAME order
   // the user is seeing (e.g. last-name A–Z), not the server's default order.
@@ -327,7 +337,7 @@ export default function EmployeesPage() {
   navParams.set("limit", "1000");
   navParams.set("offset", "0");
   const { data: navPage } = useQuery<{ data: User[] }>({
-    queryKey: ["/api/users", "nav", debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, statusFilter, sortOrder],
+    queryKey: ["/api/users", "nav", debouncedSearch, appliedDeptKey, appliedLocKey, appliedCompanyKey, appliedTaxKey, appliedCertKey, appliedRoleKey, statusFilter, sortOrder],
     queryFn: async ({ signal }) => {
       const res = await fetch(`/api/users?${navParams}`, { credentials: "include", cache: "no-store", signal });
       if (!res.ok) throw new Error("Failed to fetch employee navigation list");
@@ -489,16 +499,30 @@ export default function EmployeesPage() {
             allLabel="All Cert Statuses"
           />
         </div>
+        <div className="w-[180px]" data-testid="filter-role-multi">
+          <MultiSelect
+            options={[
+              { label: "Admin", value: "admin" },
+              { label: "Manager", value: "manager" },
+              { label: "Employee", value: "employee" },
+            ]}
+            selected={draftRoles}
+            onChange={setDraftRoles}
+            placeholder="All Access Levels"
+            allLabel="All Access Levels"
+          />
+        </div>
         {(() => {
           const draftCount =
             draftDeptIds.length + draftLocIds.length + draftCompanyIds.length +
-            draftTaxClasses.length + draftCertStatuses.length;
+            draftTaxClasses.length + draftCertStatuses.length + draftRoles.length;
           const dirty =
             draftDeptIds.join(",") !== appliedDeptKey ||
             draftLocIds.join(",") !== appliedLocKey ||
             draftCompanyIds.join(",") !== appliedCompanyKey ||
             draftTaxClasses.join(",") !== appliedTaxKey ||
-            draftCertStatuses.join(",") !== appliedCertKey;
+            draftCertStatuses.join(",") !== appliedCertKey ||
+            draftRoles.join(",") !== appliedRoleKey;
           return (
             <Button
               variant={dirty ? "default" : "outline"}
@@ -508,6 +532,7 @@ export default function EmployeesPage() {
                 setAppliedCompanyIds(draftCompanyIds);
                 setAppliedTaxClasses(draftTaxClasses);
                 setAppliedCertStatuses(draftCertStatuses);
+                setAppliedRoles(draftRoles);
               }}
               disabled={!dirty}
               data-testid="button-apply-filters"
