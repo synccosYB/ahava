@@ -51,14 +51,23 @@ function employeeName(u: Pick<User, "firstName" | "lastName" | "email">): string
   return `${u.firstName ?? ""} ${u.lastName ?? ""}`.trim() || u.email || "the employee";
 }
 
-/** Owner recipients: the email on every admin-role account. */
+/**
+ * Owner recipients: the email on every admin-role account that hasn't opted out
+ * of alert emails (`alertEmailsEnabled`). An admin with the switch OFF is skipped
+ * without changing their access or login email.
+ */
 async function ownerEmails(allUsers: User[]): Promise<string[]> {
   return allUsers
-    .filter((u) => u.role === "admin" && !u.deactivatedAt && u.email)
+    .filter((u) => u.role === "admin" && !u.deactivatedAt && u.alertEmailsEnabled !== false && u.email)
     .map((u) => u.email as string);
 }
 
-/** The employee's department manager(s)' emails (explicit department-manager links). */
+/**
+ * The employee's department manager(s)' emails (explicit department-manager
+ * links). A manager who has opted out of alert emails is skipped. Managers only
+ * ever receive warnings for employees in a department they manage — never for the
+ * whole company — so turning a manager off here affects only their own people.
+ */
 async function managerEmails(employee: User): Promise<string[]> {
   const deptIds = await storage.getUserDepartmentIds(employee.id);
   const out = new Set<string>();
@@ -67,7 +76,7 @@ async function managerEmails(employee: User): Promise<string[]> {
     for (const link of links) {
       if (link.userId === employee.id) continue;
       const mgr = await storage.getUser(link.userId);
-      if (mgr && !mgr.deactivatedAt && mgr.email) out.add(mgr.email);
+      if (mgr && !mgr.deactivatedAt && mgr.alertEmailsEnabled !== false && mgr.email) out.add(mgr.email);
     }
   }
   return [...out];

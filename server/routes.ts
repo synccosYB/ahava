@@ -1314,6 +1314,8 @@ export async function registerRoutes(
     phone: optionalUserPhone,
     // Per-admin opt-out from the global idle auto-logout.
     idleLogoutExempt: z.boolean().optional(),
+    // Per-admin/manager opt-out from alert/warning emails.
+    alertEmailsEnabled: z.boolean().optional(),
   });
 
   const bulkAssignDivisionSchema = z.object({
@@ -1786,6 +1788,7 @@ export async function registerRoutes(
     if (parsed.data.email !== undefined) identityPatch.email = parsed.data.email;
     if (parsed.data.phone !== undefined) identityPatch.phone = parsed.data.phone;
     if (parsed.data.idleLogoutExempt !== undefined) identityPatch.idleLogoutExempt = parsed.data.idleLogoutExempt;
+    if (parsed.data.alertEmailsEnabled !== undefined) identityPatch.alertEmailsEnabled = parsed.data.alertEmailsEnabled;
 
     const updated = await storage.updateUser(String(req.params.id), {
       companyId: next.companyId,
