@@ -147,6 +147,27 @@ function headerIndex(rows: string[][]): { idx: Record<string, number>; dataStart
   return null;
 }
 
+/** Normalize an employee name for matching: trimmed, lower-case, collapsed spaces. */
+function normalizeName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Index employees by normalized name for fallback matching when a row has no
+ * Clock # (an employee without an employee number exports with a blank Clock #).
+ * A name shared by more than one employee maps to the sentinel "AMBIGUOUS" so we
+ * never guess — those rows are reported as needing a Clock # instead.
+ */
+function buildNameIndex(employees: PayrollReportEmployee[]): Map<string, PayrollReportEmployee | "AMBIGUOUS"> {
+  const idx = new Map<string, PayrollReportEmployee | "AMBIGUOUS">();
+  for (const e of employees) {
+    const key = normalizeName(e.employeeName || "");
+    if (!key) continue;
+    idx.set(key, idx.has(key) ? "AMBIGUOUS" : e);
+  }
+  return idx;
+}
+
 export function diffSummary(
   csvRows: string[][],
   employees: PayrollReportEmployee[],
@@ -160,21 +181,41 @@ export function diffSummary(
   const curHoursCol = h.idx["current hours"];
   const curAmountCol = h.idx["current amount"];
   const byClock = new Map(employees.filter((e) => e.clockNumber).map((e) => [e.clockNumber.trim(), e]));
+  const nameIndex = buildNameIndex(employees);
+  const nameCol = h.idx["employee name"];
   const changes: ReimportSummaryChange[] = [];
   for (let i = h.dataStart; i < csvRows.length; i++) {
     const r = csvRows[i];
     const clockNumber = (r[h.idx["clock #"]] ?? "").trim();
-    if (!clockNumber) continue; // skip blank lines
+    const nameCell = (nameCol !== undefined ? (r[nameCol] ?? "") : "").trim();
+    if (!clockNumber && !nameCell) continue; // truly blank line
     const adjH = parseNum(r[h.idx["adjust hours"]]);
     const adjA = parseNum(r[h.idx["adjust $"]]);
-    const emp = byClock.get(clockNumber);
-    const name = emp?.employeeName ?? (r[h.idx["employee name"]] ?? "").trim();
+
+    // Resolve the employee: Clock # wins; when it's blank or unmatched, fall back
+    // to a UNIQUE employee-name match (employees without a Clock # export blank).
+    let emp = clockNumber ? byClock.get(clockNumber) : undefined;
+    let ambiguousName = false;
+    if (!emp && nameCell) {
+      const byName = nameIndex.get(normalizeName(nameCell));
+      if (byName === "AMBIGUOUS") ambiguousName = true;
+      else if (byName) emp = byName;
+    }
+    const matchedByName = !!emp && !clockNumber;
+    const name = emp?.employeeName ?? nameCell;
+    const dispClock = clockNumber || emp?.clockNumber || "";
+
     if (adjH === null || adjA === null) {
-      changes.push({ clockNumber, employeeId: emp?.employeeId ?? null, name, adjustHours: 0, adjustAmount: 0, oldHours: emp?.totalPaidHours ?? 0, oldAmount: emp?.totalAmount ?? 0, newHours: 0, newAmount: 0, status: "error", note: "Adjust columns must be numbers (e.g. +2 or -50)." });
+      changes.push({ clockNumber: dispClock, employeeId: emp?.employeeId ?? null, name, adjustHours: 0, adjustAmount: 0, oldHours: emp?.totalPaidHours ?? 0, oldAmount: emp?.totalAmount ?? 0, newHours: 0, newAmount: 0, status: "error", note: "Adjust columns must be numbers (e.g. +2 or -50)." });
       continue;
     }
     if (!emp) {
-      changes.push({ clockNumber, employeeId: null, name, adjustHours: adjH, adjustAmount: adjA, oldHours: 0, oldAmount: 0, newHours: 0, newAmount: 0, status: "unknown", note: "No employee in this batch with that Clock #." });
+      const note = ambiguousName
+        ? `More than one employee named "${nameCell}" — add their Clock # to the row.`
+        : clockNumber
+          ? "No employee in this batch with that Clock #."
+          : `No employee named "${nameCell}" in this batch.`;
+      changes.push({ clockNumber: dispClock, employeeId: null, name, adjustHours: adjH, adjustAmount: adjA, oldHours: 0, oldAmount: 0, newHours: 0, newAmount: 0, status: "unknown", note });
       continue;
     }
 
@@ -205,17 +246,21 @@ export function diffSummary(
     }
 
     if (effAdjH === 0 && effAdjA === 0) {
-      changes.push({ clockNumber, employeeId: emp.employeeId, name, adjustHours: 0, adjustAmount: 0, oldHours: emp.totalPaidHours, oldAmount: emp.totalAmount, newHours: emp.totalPaidHours, newAmount: emp.totalAmount, status: "unchanged" });
+      changes.push({ clockNumber: dispClock, employeeId: emp.employeeId, name, adjustHours: 0, adjustAmount: 0, oldHours: emp.totalPaidHours, oldAmount: emp.totalAmount, newHours: emp.totalPaidHours, newAmount: emp.totalAmount, status: "unchanged" });
       continue;
     }
     const newHours = round2(emp.totalPaidHours + effAdjH);
     const newAmount = round2(emp.totalAmount + effAdjH * emp.payRate + effAdjA);
+    const noteParts = [
+      viaOverwrite ? "From the edited total (Current column)." : null,
+      matchedByName ? "Matched by name (no Clock #)." : null,
+    ].filter(Boolean);
     changes.push({
-      clockNumber, employeeId: emp.employeeId, name,
+      clockNumber: dispClock, employeeId: emp.employeeId, name,
       adjustHours: round2(effAdjH), adjustAmount: round2(effAdjA),
       oldHours: round2(emp.totalPaidHours), oldAmount: round2(emp.totalAmount),
       newHours, newAmount, status: "changed",
-      note: viaOverwrite ? "From the edited total (Current column)." : undefined,
+      note: noteParts.length ? noteParts.join(" ") : undefined,
     });
   }
   return { changes, headerOk: true };
@@ -229,39 +274,60 @@ export function diffDetailed(
   if (!h || h.idx["date"] === undefined || h.idx["hours"] === undefined) {
     return { changes: [], headerOk: false };
   }
-  // Index report days by clock+date and the employee by clock.
+  // Index the employee by clock AND by (unique) name, and their report days by
+  // employeeId+date — so an employee with no Clock # still matches by name.
   const dayByKey = new Map<string, { emp: PayrollReportEmployee; oldHours: number; oldAmount: number }>();
   const empByClock = new Map<string, PayrollReportEmployee>();
+  const nameIndex = buildNameIndex(employees);
   for (const e of employees) {
-    if (!e.clockNumber) continue;
-    empByClock.set(e.clockNumber.trim(), e);
-    for (const d of e.days) dayByKey.set(`${e.clockNumber.trim()}__${d.sortDate}`, { emp: e, oldHours: d.paidHours, oldAmount: d.amount });
+    if (e.clockNumber) empByClock.set(e.clockNumber.trim(), e);
+    for (const d of e.days) dayByKey.set(`${e.employeeId}__${d.sortDate}`, { emp: e, oldHours: d.paidHours, oldAmount: d.amount });
   }
+  const nameCol = h.idx["employee name"];
   const changes: ReimportDetailedChange[] = [];
   for (let i = h.dataStart; i < csvRows.length; i++) {
     const r = csvRows[i];
     const clockNumber = (r[h.idx["clock #"]] ?? "").trim();
+    const nameCell = (nameCol !== undefined ? (r[nameCol] ?? "") : "").trim();
     const date = (r[h.idx["date"]] ?? "").trim();
-    if (!clockNumber || !date) continue;
+    if ((!clockNumber && !nameCell) || !date) continue;
     const newHours = parseNum(r[h.idx["hours"]]);
-    const emp = empByClock.get(clockNumber);
-    const name = emp?.employeeName ?? (r[h.idx["employee name"]] ?? "").trim();
+
+    // Resolve the employee: Clock # wins, else a unique name match.
+    let emp = clockNumber ? empByClock.get(clockNumber) : undefined;
+    let ambiguousName = false;
+    if (!emp && nameCell) {
+      const byName = nameIndex.get(normalizeName(nameCell));
+      if (byName === "AMBIGUOUS") ambiguousName = true;
+      else if (byName) emp = byName;
+    }
+    const matchedByName = !!emp && !clockNumber;
+    const name = emp?.employeeName ?? nameCell;
+    const dispClock = clockNumber || emp?.clockNumber || "";
+
     if (newHours === null || newHours < 0) {
-      changes.push({ clockNumber, employeeId: emp?.employeeId ?? null, name, date, oldHours: 0, newHours: 0, oldAmount: 0, newAmount: 0, status: "error", note: "Hours must be a non-negative number." });
+      changes.push({ clockNumber: dispClock, employeeId: emp?.employeeId ?? null, name, date, oldHours: 0, newHours: 0, oldAmount: 0, newAmount: 0, status: "error", note: "Hours must be a non-negative number." });
       continue;
     }
-    const day = dayByKey.get(`${clockNumber}__${date}`);
+    const day = emp ? dayByKey.get(`${emp.employeeId}__${date}`) : undefined;
     if (!emp || !day) {
-      changes.push({ clockNumber, employeeId: emp?.employeeId ?? null, name, date, oldHours: 0, newHours, oldAmount: 0, newAmount: 0, status: "unknown", note: emp ? "No day in this batch for that Clock # + date." : "No employee in this batch with that Clock #." });
+      const note = ambiguousName
+        ? `More than one employee named "${nameCell}" — add their Clock # to the row.`
+        : emp
+          ? "No day in this batch for that employee + date."
+          : clockNumber
+            ? "No employee in this batch with that Clock #."
+            : `No employee named "${nameCell}" in this batch.`;
+      changes.push({ clockNumber: dispClock, employeeId: emp?.employeeId ?? null, name, date, oldHours: 0, newHours, oldAmount: 0, newAmount: 0, status: "unknown", note });
       continue;
     }
     if (round2(newHours) === round2(day.oldHours)) {
-      changes.push({ clockNumber, employeeId: emp.employeeId, name, date, oldHours: round2(day.oldHours), newHours: round2(newHours), oldAmount: round2(day.oldAmount), newAmount: round2(day.oldAmount), status: "unchanged" });
+      changes.push({ clockNumber: dispClock, employeeId: emp.employeeId, name, date, oldHours: round2(day.oldHours), newHours: round2(newHours), oldAmount: round2(day.oldAmount), newAmount: round2(day.oldAmount), status: "unchanged" });
       continue;
     }
     // Overwrite: the day becomes `newHours` regular at the employee's rate.
     const newAmount = round2(newHours * emp.payRate);
-    changes.push({ clockNumber, employeeId: emp.employeeId, name, date, oldHours: round2(day.oldHours), newHours: round2(newHours), oldAmount: round2(day.oldAmount), newAmount, status: "changed" });
+    changes.push({ clockNumber: dispClock, employeeId: emp.employeeId, name, date, oldHours: round2(day.oldHours), newHours: round2(newHours), oldAmount: round2(day.oldAmount), newAmount, status: "changed", note: matchedByName ? "Matched by name (no Clock #)." : undefined });
   }
   return { changes, headerOk: true };
 }
