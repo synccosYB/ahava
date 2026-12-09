@@ -12030,6 +12030,23 @@ export async function registerRoutes(
           .update(payrollSubmissionsTable)
           .set({ payrollExportId: null })
           .where(eq(payrollSubmissionsTable.payrollExportId, exportId));
+        // Clear every remaining foreign-key reference to this export so the
+        // delete doesn't trip a 23503 FK violation:
+        //  - back-pay items that name this export as their SOURCE (audit pointer);
+        //  - adjustments that were ROUTED to this export (audit pointer);
+        //  - adjustments that BELONG to this export (payroll_export_id is NOT
+        //    NULL, so they can't be orphaned — they're removed with the batch;
+        //    a draft/exported batch normally has none, since adjustments are
+        //    raised only after a batch is sent).
+        await tx
+          .update(payrollBackpayItemsTable)
+          .set({ sourcePayrollExportId: null })
+          .where(eq(payrollBackpayItemsTable.sourcePayrollExportId, exportId));
+        await tx
+          .update(payrollAdjustmentsTable)
+          .set({ routedToExportId: null })
+          .where(eq(payrollAdjustmentsTable.routedToExportId, exportId));
+        await tx.delete(payrollAdjustmentsTable).where(eq(payrollAdjustmentsTable.payrollExportId, exportId));
         await tx.delete(payrollBatchRecordsTable).where(eq(payrollBatchRecordsTable.payrollExportId, exportId));
         await tx.delete(payrollExportsTable).where(eq(payrollExportsTable.id, exportId));
       });
