@@ -278,10 +278,10 @@ export default function PayrollPrepPage() {
       // can immediately rebuild it.
       setForm((f) => ({ ...f, periodStart: batch.startDate, periodEnd: batch.endDate }));
       setDeleteBatch(null);
-      toast({ title: "Draft deleted", description: "Regenerate the batch to rebuild it with the latest corrections." });
+      toast({ title: "Batch cleared for rebuild", description: "Open Create Batch (dates are pre-filled) and generate it again to pick up the latest settings." });
     },
     onError: (err: Error) => {
-      toast({ title: "Failed to delete draft", description: err.message, variant: "destructive" });
+      toast({ title: "Couldn't rebuild batch", description: err.message, variant: "destructive" });
     },
   });
 
@@ -786,7 +786,7 @@ export default function PayrollPrepPage() {
                             </DropdownMenuContent>
                           </DropdownMenu>
                         )}
-                        {batch.status === "draft" && (
+                        {(batch.status === "draft" || batch.status === "exported") && (
                           <Button variant="outline" size="sm" onClick={() => setDeleteBatch(batch)} data-testid={`button-rebuild-${batch.id}`}>
                             <RefreshCw className="h-3 w-3 mr-1" /> Rebuild
                           </Button>
@@ -947,10 +947,11 @@ export default function PayrollPrepPage() {
       <AlertDialog open={!!deleteBatch} onOpenChange={(open) => !open && setDeleteBatch(null)}>
         <AlertDialogContent data-testid="dialog-rebuild-confirm">
           <AlertDialogHeader>
-            <AlertDialogTitle>Rebuild this draft batch?</AlertDialogTitle>
+            <AlertDialogTitle>Rebuild this {deleteBatch?.status === "exported" ? "exported" : "draft"} batch?</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteBatch ? `This deletes the draft for ${formatDateRange(deleteBatch.startDate, deleteBatch.endDate)} and pre-fills the generator with its dates so you can regenerate it with the latest corrections. ` : ""}
-              Its confirmed days are released back to "ready" and any back-pay it carried is returned to the pending-paid queue — nothing owed is lost. Only drafts can be rebuilt; sent batches must be reopened.
+              {deleteBatch ? `This deletes the ${deleteBatch.status === "exported" ? "exported batch" : "draft"} for ${formatDateRange(deleteBatch.startDate, deleteBatch.endDate)} and pre-fills the generator with its dates so you can regenerate it — picking up the latest rates, split-pay settings, and timesheet corrections. ` : ""}
+              {deleteBatch?.status === "exported" ? "This batch was only exported (a report was generated), not sent to payroll, so rebuilding is safe. You'll generate the report again after. " : ""}
+              Its confirmed days are released back to "ready" and any back-pay it carried is returned to the pending-paid queue — nothing owed is lost. Sent batches can't be rebuilt; their changes go through Adjustments.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -960,7 +961,7 @@ export default function PayrollPrepPage() {
               disabled={deleteMutation.isPending}
               data-testid="button-rebuild-confirm"
             >
-              {deleteMutation.isPending ? "Deleting…" : "Delete draft"}
+              {deleteMutation.isPending ? "Deleting…" : (deleteBatch?.status === "exported" ? "Delete & rebuild" : "Delete draft")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
