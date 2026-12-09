@@ -184,6 +184,12 @@ export const users = pgTable("users", {
   // (via their own Profile); everyone else is always subject to the global
   // timeout. Default false = subject to auto-logout.
   idleLogoutExempt: boolean("idle_logout_exempt").default(false).notNull(),
+  // Whether this person receives alert/warning emails (e.g. approaching
+  // overtime). Only admins and department managers are ever recipients; this
+  // switch lets a specific admin or manager be turned OFF without changing their
+  // access or login email. Default true = they receive them. Employees never
+  // receive alert emails regardless of this flag.
+  alertEmailsEnabled: boolean("alert_emails_enabled").default(true).notNull(),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });

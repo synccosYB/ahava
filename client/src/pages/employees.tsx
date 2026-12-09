@@ -3678,6 +3678,9 @@ function EmployeeProfile({
           {(user?.canBeLocationScoped || user?.role === "manager") && (
             <ManagerScopeEditor userId={userId} />
           )}
+          {(user?.role === "admin" || user?.role === "manager") && (
+            <AlertEmailsCard userId={userId} enabled={(user as { alertEmailsEnabled?: boolean })?.alertEmailsEnabled !== false} />
+          )}
           <Card data-testid="card-employment">
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle>Employment Details</CardTitle>
@@ -5395,6 +5398,60 @@ function ManagerScopeEditor({ userId }: { userId: string }) {
           >
             Save scope
           </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+// Per-admin/manager toggle: whether this person receives alert/warning emails
+// (e.g. approaching overtime). Employees never receive them, so this only shows
+// for admins and managers. Default on.
+function AlertEmailsCard({ userId, enabled }: { userId: string; enabled: boolean }) {
+  const { toast } = useToast();
+  const [on, setOn] = useState(enabled);
+  useEffect(() => { setOn(enabled); }, [enabled]);
+
+  const mutation = useMutation({
+    mutationFn: async (next: boolean) => {
+      await apiRequest("PATCH", `/api/users/${userId}`, { alertEmailsEnabled: next });
+    },
+    onSuccess: (_d, next) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/users", userId] });
+      toast({ title: next ? "Alert emails turned on" : "Alert emails turned off" });
+    },
+    onError: (err: Error, next) => {
+      setOn(!next); // revert optimistic toggle
+      toast({ title: "Couldn't update alert emails", description: err.message, variant: "destructive" });
+    },
+  });
+
+  return (
+    <Card data-testid="card-alert-emails">
+      <CardHeader>
+        <CardTitle>Alert emails</CardTitle>
+        <p className="text-sm text-muted-foreground">
+          Whether this person receives warning emails (like an employee nearing weekly
+          overtime). An admin who's on gets alerts for everyone; a manager who's on gets
+          them only for their own people. Employees never receive alert emails.
+        </p>
+      </CardHeader>
+      <CardContent>
+        <div className="flex items-center justify-between rounded-md border p-3">
+          <div className="space-y-0.5">
+            <Label htmlFor={`alert-emails-${userId}`}>Receive alert emails</Label>
+            <p className="text-xs text-muted-foreground">
+              Turn off to stop sending this person alert emails — without changing their
+              access or login email.
+            </p>
+          </div>
+          <Switch
+            id={`alert-emails-${userId}`}
+            checked={on}
+            onCheckedChange={(v) => { setOn(v); mutation.mutate(v); }}
+            disabled={mutation.isPending}
+            data-testid="switch-alert-emails"
+          />
         </div>
       </CardContent>
     </Card>
