@@ -12004,10 +12004,15 @@ export async function registerRoutes(
       const exportId = String(req.params.id);
       const exp = await storage.getPayrollExport(exportId);
       if (!exp) return res.status(404).json({ message: "Payroll export not found" });
-      if (exp.status !== "draft") {
+      // Draft and EXPORTED batches can be deleted/rebuilt — an exported batch has
+      // only had a report generated, not been handed off, so regenerating it to
+      // pick up config changes (rates, split pay, corrections) is safe. Sent,
+      // locked and reopened batches were handed to payroll (money out the door);
+      // those stay protected and their edits go through Adjustments instead.
+      if (exp.status !== "draft" && exp.status !== "exported") {
         return res.status(409).json({
-          message: `Only draft batches can be deleted (this one is "${exp.status}"). Reopen a sent batch before changing it.`,
-          code: "PAYROLL_NOT_DRAFT",
+          message: `Only draft or exported batches can be rebuilt (this one is "${exp.status}"). A sent batch must have its changes handled as adjustments.`,
+          code: "PAYROLL_NOT_REBUILDABLE",
         });
       }
 

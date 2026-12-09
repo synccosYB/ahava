@@ -124,6 +124,55 @@ test("diffSummary: unchanged Current total stays unchanged", () => {
   assert.equal(changes[0].status, "unchanged");
 });
 
+test("diffSummary: blank Clock # falls back to a unique NAME match (Chaim Tester case)", () => {
+  const employees = [emp({ employeeId: "u9", clockNumber: "", employeeName: "Chaim Tester", payRate: 30, totalPaidHours: 23.25, totalAmount: 666.75 })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    ",Chaim Tester,23.25,\"$666.75\",,+200\n", // blank clock, +$200 flat
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].employeeId, "u9");
+  assert.equal(changes[0].adjustAmount, 200);
+  assert.equal(changes[0].newAmount, 866.75);
+  assert.match(changes[0].note ?? "", /Matched by name/);
+});
+
+test("diffSummary: blank Clock # with a DUPLICATE name → unknown, not a wrong match", () => {
+  const employees = [
+    emp({ employeeId: "a", clockNumber: "", employeeName: "Dup Name" }),
+    emp({ employeeId: "b", clockNumber: "200", employeeName: "Dup Name" }),
+  ];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    ",Dup Name,40,\"$800.00\",2,\n",
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "unknown");
+  assert.match(changes[0].note ?? "", /More than one employee/);
+});
+
+test("diffSummary: blank Clock # with a name not in the batch → unknown", () => {
+  const employees = [emp({ clockNumber: "100", employeeName: "Real Person" })];
+  const rows = parseCsv(
+    "Clock #,Employee Name,Current Hours,Current Amount,Adjust Hours,Adjust $\n" +
+    ",Ghost Person,40,\"$800.00\",2,\n",
+  );
+  const { changes } = diffSummary(rows, employees);
+  assert.equal(changes[0].status, "unknown");
+  assert.match(changes[0].note ?? "", /No employee named/);
+});
+
+test("diffDetailed: blank Clock # falls back to a unique NAME match", () => {
+  const employees = [emp({ employeeId: "u9", clockNumber: "", employeeName: "Chaim Tester", payRate: 30, days: [day({ sortDate: "2026-11-30", paidHours: 8, amount: 240 })] })];
+  const rows = parseCsv("Clock #,Employee Name,Date,Hours,Amount\n,Chaim Tester,2026-11-30,10,\"$240.00\"\n");
+  const { changes } = diffDetailed(rows, employees);
+  assert.equal(changes[0].status, "changed");
+  assert.equal(changes[0].employeeId, "u9");
+  assert.equal(changes[0].newHours, 10);
+  assert.equal(changes[0].newAmount, 300);
+});
+
 test("parseUploadedCsv: strips BOM and auto-detects semicolon delimiter", () => {
   const employees = [emp({ clockNumber: "100", payRate: 20, totalPaidHours: 40, totalAmount: 800 })];
   // Euro-locale Excel: BOM + semicolons + edited total.
