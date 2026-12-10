@@ -91,6 +91,27 @@ const teamItems: NavItem[] = [
   { title: "Alerts", href: "/alerts", icon: Bell },
 ];
 
+// The merged "Manager" section (shown to the `manager` role). It gives managers
+// the same tools as the Admin section but scoped to their team, and folds in the
+// former "Team" items (Approvals, Alerts) so a manager has ONE section, not two.
+// Each item is gated by a permission the admin controls — a manager only sees an
+// item if they hold at least one of its `perm` keys — so visibility is
+// admin-configurable, and server-side scoping enforces what the item can touch.
+type ManagerNavItem = NavItem & {
+  perm?: string[]; // visible if the manager holds ANY of these (undefined = always)
+  badge?: "approvals" | "alerts";
+};
+
+const managerNavItems: ManagerNavItem[] = [
+  { title: "Manager Dashboard", href: "/team", icon: LayoutDashboard, perm: ["attendance.view_team"] },
+  { title: "Employees", href: "/employees", icon: Users, perm: ["users.view"] },
+  { title: "Time Sheet Review", href: "/timesheet-review", icon: CalendarRange, perm: ["attendance.view_team", "attendance.view_all", "reports.view"] },
+  { title: "Punch Changes", href: "/punch-changes", icon: History, perm: ["audit.view"] },
+  { title: "Reports", href: "/reports", icon: BarChart3, perm: ["reports.view"] },
+  { title: "Requests & Approvals", href: "/requests-approvals", icon: ClipboardList, perm: ["approvals.view", "pto.approve"], badge: "approvals" },
+  { title: "Alerts", href: "/alerts", icon: Bell, perm: ["alerts.view"], badge: "alerts" },
+];
+
 const adminItems: NavItem[] = [
   { title: "Admin Dashboard", href: "/company", icon: LayoutDashboard },
   { title: "Companies", href: "/companies", icon: Building2 },
@@ -329,7 +350,10 @@ export function AppSidebar() {
   //  - reports.view (no view_all) → department-scoped reviewer: the data
   //    endpoints filter to their management scope (hats), so they see only the
   //    departments they cover. Pay never appears on this page.
-  const isBookkeeper = !isAdmin && (has("attendance.view_all") || has("reports.view"));
+  // A non-manager, non-admin who reviews timesheets (bookkeeper). Managers are
+  // excluded because the merged "Manager" section already carries Time Sheet
+  // Review for them — this avoids a duplicate entry.
+  const isBookkeeper = !isAdmin && role !== "manager" && (has("attendance.view_all") || has("reports.view"));
 
   const { data: pendingRequests } = useQuery<TimeOffRequest[]>({
     queryKey: ["/api/time-off/pending"],
@@ -415,7 +439,41 @@ export function AppSidebar() {
           </SidebarMenu>
         </SidebarGroup>
 
-        {isManager && (
+        {/* Managers get a single merged "Manager" section, each item gated by an
+            admin-controlled permission and scoped server-side to their team. */}
+        {role === "manager" && (
+          <SidebarGroup>
+            <SidebarGroupLabel>Manager</SidebarGroupLabel>
+            <SidebarMenu>
+              {managerNavItems
+                .filter((item) => !item.perm || item.perm.some((p) => has(p)))
+                .map((item) => (
+                  <NavLinkItem
+                    key={item.href}
+                    item={item}
+                    badge={
+                      item.badge === "approvals"
+                        ? pendingCount
+                        : item.badge === "alerts"
+                          ? openAlertsCount
+                          : undefined
+                    }
+                    badgeTestId={
+                      item.badge === "approvals"
+                        ? "badge-pending-approvals"
+                        : item.badge === "alerts"
+                          ? "badge-open-alerts"
+                          : undefined
+                    }
+                  />
+                ))}
+            </SidebarMenu>
+          </SidebarGroup>
+        )}
+
+        {/* Admins keep their existing "Team" quick-links (they have the Admin
+            section separately); this preserves their current navigation. */}
+        {isAdmin && (
           <SidebarGroup>
             <SidebarGroupLabel>Team</SidebarGroupLabel>
             <SidebarMenu>

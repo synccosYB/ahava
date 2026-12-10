@@ -343,6 +343,11 @@ export interface UsersPageOptions {
   // deactivated, "all"/undefined = both. Defaults to all.
   status?: "all" | "active" | "inactive";
   excludeUserIds?: string[];
+  // Server-side team scoping: when present, restrict the result to ONLY these
+  // user ids (the caller's management scope). An empty array matches nobody.
+  // Distinct from the client-supplied location/department filters, which it is
+  // AND-ed with, so a manager can never widen past their scope by filtering.
+  includeUserIds?: string[];
   // Display order for the Employees list. "name_asc" (default) sorts A→Z by
   // first then last name; "last_name_*" sorts by last then first name.
   // Each supports ascending and descending order. Applied in SQL so it holds
@@ -1104,6 +1109,15 @@ export class DatabaseStorage implements IStorage {
     }
     if (opts.excludeUserIds && opts.excludeUserIds.length > 0) {
       conditions.push(sql`${users.id} not in (${sql.join(opts.excludeUserIds.map((id) => sql`${id}`), sql`, `)})` as SQL);
+    }
+    // Team-scope restriction (managers): limit to the caller's scoped user ids.
+    // An empty list means "no one in scope" → match nothing (not "everyone").
+    if (opts.includeUserIds) {
+      if (opts.includeUserIds.length === 0) {
+        conditions.push(sql`false` as SQL);
+      } else {
+        conditions.push(sql`${users.id} in (${sql.join(opts.includeUserIds.map((id) => sql`${id}`), sql`, `)})` as SQL);
+      }
     }
     // Active (not deactivated) vs inactive (deactivated). "all"/undefined → both.
     if (opts.status === "active") {

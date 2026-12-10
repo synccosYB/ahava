@@ -154,8 +154,12 @@ const SYSTEM_ROLES = [
     description: "Manage a specific location",
     permissions: [
       "company.view",
-      "users.view",
+      // Edit-by-default for the Manager section: view + edit their team's
+      // employee records (profile fields; scoped server-side to their location).
+      "users.view", "users.edit",
       "departments.view", "departments.edit",
+      // Punch Changes page (team-scoped history of punch edits).
+      "audit.view",
       "attendance.view_team", "attendance.edit", "attendance.delete", "attendance.approve_corrections",
       "pto.view_team", "pto.approve",
       "reports.view",
@@ -172,8 +176,12 @@ const SYSTEM_ROLES = [
     description: "Manage a specific department",
     permissions: [
       "company.view",
-      "users.view",
+      // Edit-by-default for the Manager section: view + edit their team's
+      // employee records (profile fields; scoped server-side to their dept).
+      "users.view", "users.edit",
       "departments.view",
+      // Punch Changes page (team-scoped history of punch edits).
+      "audit.view",
       "attendance.view_team", "attendance.clock", "attendance.view_self",
       "attendance.edit", "attendance.delete",
       "pto.view_team", "pto.approve", "pto.request", "pto.view_self",

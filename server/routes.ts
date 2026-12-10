@@ -441,6 +441,34 @@ export const requireRole = (...roles: string[]): RequestHandler => {
   };
 };
 
+// Team-scope helpers for the Manager section. A manager may only read/edit
+// employees within their management scope (their location/department "hats",
+// resolved by storage.getScopedUserIds). Admins and super admins are never
+// scope-limited. These centralize the pattern already used inline for policies
+// (see /api/effective-policy, /api/users/:id/applicable-policies) so every
+// Manager-reachable endpoint enforces the same invariant server-side.
+
+// Returns the set of user ids the caller may act on, or null when the caller is
+// unrestricted (admin / super admin) and should see everyone.
+async function resolveScopeUserIds(req: any): Promise<Set<string> | null> {
+  const user = req.authUser as User;
+  if (!user) return new Set();
+  const perms = await resolveUserPermissions(user.id);
+  if (user.role === "admin" || perms.has("system.super_admin")) return null;
+  const scoped = await storage.getScopedUserIds(user);
+  scoped.add(user.id);
+  return scoped;
+}
+
+// Guard for endpoints that act on a single target user. Returns true when the
+// caller is allowed to touch targetUserId; false (with no response sent) when
+// they are out of scope so the caller can send the 403.
+async function callerCanActOnUser(req: any, targetUserId: string): Promise<boolean> {
+  const scope = await resolveScopeUserIds(req);
+  if (scope === null) return true;
+  return scope.has(targetUserId);
+}
+
 function sanitizeUserForKiosk(user: User, departmentName?: string, allowedPunchSources?: string[]) {
   return {
     id: user.id,
@@ -698,6 +726,12 @@ export async function registerRoutes(
   app.get("/api/users", requireAuth, requirePermission("users.view"), requestCache({ scope: "user" }), async (req, res) => {
     const pagination = parsePagination(req.query, { defaultLimit: 25, maxLimit: 1000 });
     const excludeUserIds = isSuperAdmin(req) ? [] : [SUPER_ADMIN_USER_ID];
+    // Team scoping: a manager (non-admin) only ever sees employees in their
+    // management scope, regardless of any location/department filter they send.
+    // null = unrestricted (admin). We AND this into the query so a crafted
+    // request can't widen past the caller's scope.
+    const scope = await resolveScopeUserIds(req);
+    const includeUserIds = scope === null ? undefined : Array.from(scope);
 
     // Attach role-rule provenance: which active rule (if any) matches this
     // user. UI uses this to show "Set by rule" only when an actual rule
@@ -738,6 +772,7 @@ export async function registerRoutes(
           ? req.query.sort
           : "name_asc",
         excludeUserIds,
+        includeUserIds,
         limit: pagination.limit,
         offset: pagination.offset,
       });
@@ -748,6 +783,7 @@ export async function registerRoutes(
     // array, capped so an unbounded fetch is impossible.
     const { rows } = await storage.getUsersPage({
       excludeUserIds,
+      includeUserIds,
       limit: DIRECTORY_MAX_USERS,
       offset: 0,
     });
@@ -757,6 +793,13 @@ export async function registerRoutes(
   app.patch("/api/users/:id/role", requireAuth, requirePermission("users.edit"), async (req, res) => {
     if (String(req.params.id) === SUPER_ADMIN_USER_ID && !isSuperAdmin(req)) {
       return res.status(404).json({ message: "User not found" });
+    }
+    // Access-role changes are privilege management, not team editing: restrict
+    // to admins so a scoped manager (who now holds users.edit) can't change an
+    // employee's access level or escalate their own team.
+    const roleActor = (req as any).authUser as User;
+    if (roleActor.role !== "admin" && !isSuperAdmin(req)) {
+      return res.status(403).json({ message: "Only an administrator can change access roles" });
     }
     const parsed = roleSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -919,6 +962,12 @@ export async function registerRoutes(
       const id = String(req.params.id);
       if (id === SUPER_ADMIN_USER_ID && !isSuperAdmin(req)) {
         return res.status(404).json({ message: "User not found" });
+      }
+      // Assigning RBAC roles is privilege management: admins only. A scoped
+      // manager holding users.edit must not be able to grant roles.
+      const rolesActor = req.authUser as User;
+      if (rolesActor.role !== "admin" && !isSuperAdmin(req)) {
+        return res.status(403).json({ message: "Only an administrator can assign roles" });
       }
       const parsed = setUserRolesSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1723,6 +1772,23 @@ export async function registerRoutes(
     }
     const existing = await storage.getUser(String(req.params.id));
     if (!existing) return res.status(404).json({ message: "User not found" });
+
+    // Team-scope enforcement for the Manager Employees page. A non-admin editor
+    // may only edit employees within their management scope, and only their
+    // profile fields — never structural assignment (company / location /
+    // department), which would let them move an employee out of their scope.
+    const editActor = (req as any).authUser as User;
+    const editorIsAdmin = editActor.role === "admin" || isSuperAdmin(req);
+    if (!editorIsAdmin) {
+      if (!(await callerCanActOnUser(req, existing.id))) {
+        return res.status(403).json({ message: "Not authorized to edit this employee" });
+      }
+      parsed.data.companyId = undefined;
+      parsed.data.departmentId = undefined;
+      parsed.data.locationId = undefined;
+      parsed.data.departmentIds = undefined;
+      parsed.data.locationIds = undefined;
+    }
 
     if (parsed.data.email && parsed.data.email !== existing.email) {
       const dup = await storage.getUserByEmail(parsed.data.email);
@@ -3117,9 +3183,16 @@ export async function registerRoutes(
     res.json({ scopes });
   });
 
-  app.put("/api/users/:id/manager-scopes", requireAuth, requirePermission("users.edit"), async (req, res) => {
+  app.put("/api/users/:id/manager-scopes", requireAuth, requirePermission("users.edit"), async (req: any, res) => {
     const target = await storage.getUser(String(req.params.id));
     if (!target) return res.status(404).json({ message: "User not found" });
+    // Defining which location/department a user manages is privilege
+    // management: admins only. A scoped manager holding users.edit must not be
+    // able to grant or widen management scope (their own or anyone else's).
+    const scopeActor = req.authUser as User;
+    if (scopeActor.role !== "admin" && !isSuperAdmin(req)) {
+      return res.status(403).json({ message: "Only an administrator can set manager scopes" });
+    }
     const parsed = z
       .object({
         scopes: z.array(
@@ -3133,8 +3206,21 @@ export async function registerRoutes(
     if (!parsed.success) {
       return res.status(400).json({ message: "Invalid manager scopes", errors: parsed.error.flatten() });
     }
+    const before = await storage.getManagerScopes(String(req.params.id));
     await storage.setManagerScopes(String(req.params.id), parsed.data.scopes);
     const scopes = await storage.getManagerScopes(String(req.params.id));
+    // Audit: manager-assignment changes were previously unlogged. Record who
+    // changed whose management scope, with before/after.
+    await writeAuditLog({
+      actorUserId: scopeActor.id,
+      targetType: "user",
+      targetId: String(req.params.id),
+      action: "user.manager_scopes_change",
+      oldValue: { scopes: before.map((s) => ({ locationId: s.locationId ?? null, departmentId: s.departmentId ?? null })) },
+      newValue: { scopes: scopes.map((s) => ({ locationId: s.locationId ?? null, departmentId: s.departmentId ?? null })) },
+      context: { source: "manual" },
+      ...getAuditContext(req),
+    });
     res.json({ scopes });
   });
 
@@ -3420,6 +3506,17 @@ export async function registerRoutes(
       ]);
       let changes = logs.filter((l) => changeActions.has(l.action));
       if (employeeId) changes = changes.filter((l) => ((l.context as any)?.employeeId) === employeeId);
+      // Team scoping: a non-admin (manager) only sees punch changes for employees
+      // in their management scope. null = unrestricted (admin). A row with no
+      // employeeId in context is dropped for scoped callers since it can't be
+      // confirmed in-scope.
+      const punchScope = await resolveScopeUserIds(req);
+      if (punchScope !== null) {
+        changes = changes.filter((l) => {
+          const eid = (l.context as any)?.employeeId;
+          return typeof eid === "string" && punchScope.has(eid);
+        });
+      }
       const page = changes.slice(offset, offset + limit);
 
       // Resolve employee + actor names once.
