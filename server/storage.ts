@@ -615,6 +615,7 @@ export interface IStorage {
   removeUserAccessScope(id: string): Promise<void>;
 
   getScopedUserIds(user: User): Promise<Set<string>>;
+  filterToEmployeeIds(ids: Set<string>): Promise<Set<string>>;
   getManagerScopedUserIds(userId: string): Promise<Set<string> | null>;
   getManagerScopes(userId: string): Promise<ManagerScope[]>;
   setManagerScopes(userId: string, hats: Array<{ locationId?: string | null; departmentId?: string | null }>): Promise<void>;
@@ -3081,64 +3082,81 @@ export class DatabaseStorage implements IStorage {
     return new Set(rows.map((r) => r.id));
   }
 
+  // Keep only the EMPLOYEE-access-level users from a set of ids. Managers see and
+  // act on employees only — never peers (other managers) or anyone above (admins
+  // / super admins). Chain-of-command: a manager's visible people are strictly
+  // below them, which per the owner's spec means the Employee access level.
+  async filterToEmployeeIds(ids: Set<string>): Promise<Set<string>> {
+    if (ids.size === 0) return new Set();
+    const rows = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(inArray(users.id, Array.from(ids)), eq(users.role, "employee")));
+    return new Set(rows.map((r) => r.id));
+  }
+
   async getScopedUserIds(user: User): Promise<Set<string>> {
     if (user.role === "admin") {
       const allUsers = await this.getAllUsers();
       return new Set(allUsers.map(u => u.id));
     }
 
-    // Hats (manager_scopes) win when defined; otherwise fall back to the legacy
-    // membership scoping below. A manager always sees themselves too.
+    // A manager sees EMPLOYEES within their explicit location/department scope
+    // only. Hats (manager_scopes) define that scope when present; otherwise fall
+    // back to the manager's OWN location/department membership. Crucially, an
+    // unscoped manager (no hats, no location, no department) sees NOBODY — never
+    // the whole company — and the result is always filtered to employee-level
+    // people so peers and admins never appear.
+    // A manager is always in their own scope (self-access: own profile/timesheet),
+    // even though they aren't an "employee" — self is added back after filtering.
     const hatScoped = await this.getManagerScopedUserIds(user.id);
     if (hatScoped) {
-      hatScoped.add(user.id);
-      return hatScoped;
+      const emps = await this.filterToEmployeeIds(hatScoped);
+      emps.add(user.id);
+      return emps;
     }
 
-    const conditions: any[] = [];
     const managerLocIds = userLocationIds(user);
     const managerDeptIds = userDepartmentIds(user);
-
-    if (user.companyId) {
-      conditions.push(eq(users.companyId, user.companyId));
-    }
-    // Membership scope: an employee is in scope if ANY of their location/department
-    // assignments (join OR legacy column) overlaps ANY of the manager's scopes.
+    const scopeConds: SQL[] = [];
+    // In scope if ANY of their location/department assignments (join OR legacy
+    // column) overlaps ANY of the manager's own locations/departments.
     if (managerLocIds.length > 0) {
-      conditions.push(
+      scopeConds.push(
         or(
           inArray(users.locationId, managerLocIds),
           inArray(
             users.id,
-            db
-              .select({ id: employeeLocations.userId })
-              .from(employeeLocations)
-              .where(inArray(employeeLocations.locationId, managerLocIds)),
+            db.select({ id: employeeLocations.userId }).from(employeeLocations).where(inArray(employeeLocations.locationId, managerLocIds)),
           ),
-        ),
+        )! as SQL,
       );
     }
     if (managerDeptIds.length > 0) {
-      conditions.push(
+      scopeConds.push(
         or(
           inArray(users.departmentId, managerDeptIds),
           inArray(
             users.id,
-            db
-              .select({ id: employeeDepartments.userId })
-              .from(employeeDepartments)
-              .where(inArray(employeeDepartments.departmentId, managerDeptIds)),
+            db.select({ id: employeeDepartments.userId }).from(employeeDepartments).where(inArray(employeeDepartments.departmentId, managerDeptIds)),
           ),
-        ),
+        )! as SQL,
       );
     }
 
-    if (conditions.length === 0) {
+    // No location AND no department scope → an unscoped manager sees only
+    // themselves (do NOT fall back to the whole company).
+    if (scopeConds.length === 0) {
       return new Set([user.id]);
     }
 
-    const scopedUsers = await db.select({ id: users.id }).from(users).where(and(...conditions));
-    return new Set(scopedUsers.map(u => u.id));
+    const scopedUsers = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.role, "employee"), or(...scopeConds)));
+    const set = new Set(scopedUsers.map(u => u.id));
+    set.add(user.id);
+    return set;
   }
 
   // --- Manager hats (Note #3) ------------------------------------------------

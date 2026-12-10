@@ -4126,31 +4126,32 @@ export async function registerRoutes(
     }
     // Note #3: manager hats (manager_scopes) win when defined — the union of the
     // manager's (location?, department?) scopes. Falls through to the legacy
-    // department-manager logic when the manager has no hats yet.
+    // department-manager logic when the manager has no hats yet. The resulting
+    // team is ALWAYS filtered to employee-level people (see filterToEmployeeIds):
+    // a manager reviews/approves for employees only, never peers or admins.
+    let team: Set<string>;
     const hatScoped = await storage.getManagerScopedUserIds(user.id);
     if (hatScoped) {
       hatScoped.delete(user.id);
-      return hatScoped;
-    }
-    const managedDepts = await storage.getDepartmentsForManager(user.id);
-    if (managedDepts.length > 0) {
-      const allUserIds = new Set<string>();
-      for (const dept of managedDepts) {
-        const deptUsers = await storage.getUsersByDepartment(dept.id);
-        deptUsers.forEach(u => { if (u.id !== user.id) allUserIds.add(u.id); });
+      team = hatScoped;
+    } else {
+      const managedDepts = await storage.getDepartmentsForManager(user.id);
+      if (managedDepts.length > 0) {
+        team = new Set<string>();
+        for (const dept of managedDepts) {
+          const deptUsers = await storage.getUsersByDepartment(dept.id);
+          deptUsers.forEach(u => { if (u.id !== user.id) team.add(u.id); });
+        }
+      } else {
+        const ownDeptIds = userDepartmentIds(user);
+        team = new Set<string>();
+        for (const deptId of ownDeptIds) {
+          const deptUsers = await storage.getUsersByDepartment(deptId);
+          deptUsers.forEach(u => { if (u.id !== user.id) team.add(u.id); });
+        }
       }
-      return allUserIds;
     }
-    const ownDeptIds = userDepartmentIds(user);
-    if (ownDeptIds.length > 0) {
-      const teamIds = new Set<string>();
-      for (const deptId of ownDeptIds) {
-        const deptUsers = await storage.getUsersByDepartment(deptId);
-        deptUsers.forEach(u => { if (u.id !== user.id) teamIds.add(u.id); });
-      }
-      return teamIds;
-    }
-    return new Set();
+    return storage.filterToEmployeeIds(team);
   }
 
   // Whether a requester may view OTHER people's timesheets/attendance (then scoped
