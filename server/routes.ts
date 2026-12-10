@@ -6727,7 +6727,13 @@ export async function registerRoutes(
         return res.status(404).json({ message: "Employee not found." });
       }
 
-      const result = await buildEmployeeTimesheet(target, startDate, endDate);
+      // Populate manual-entry attribution (who entered a punch) only when a
+      // manager/admin is reviewing someone else's sheet — the same audience the
+      // edit-history marks are exposed to. Machine name/location is included
+      // regardless (it isn't sensitive).
+      const result = await buildEmployeeTimesheet(target, startDate, endDate, new Date(), {
+        withSourceDetail: employeeId !== requester.id,
+      });
 
       // Bonus money is pay-sensitive: only surface it to viewers who may see pay
       // (super admin / compensation.view) or to the employee viewing their own.

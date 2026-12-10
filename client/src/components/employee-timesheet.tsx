@@ -118,6 +118,9 @@ export type TimesheetEntry = {
     kioskDeviceId: string | null;
     kioskName: string | null;
     kiosk: { id: string; name: string } | null;
+    kioskLocation?: string | null;
+    enteredBy?: string | null;
+    enteredAt?: string | null;
   }>;
   // True when this "Missing Punch" day is a split clock-in-only + clock-out-only
   // pair that can be merged into one shift.
@@ -144,6 +147,55 @@ function formatSources(sources: TimesheetEntry["sources"]): string {
     return "Web";
   });
   return Array.from(new Set(labels)).join(", ");
+}
+
+// On-screen Source cell: each source is a hover tooltip. Machine punches show the
+// machine name + its location (e.g. "Third floor"); a manager/admin manual entry
+// shows who entered it and when. Falls back to plain text when there's nothing
+// extra to show.
+function SourcesCell({ sources }: { sources: TimesheetEntry["sources"] }) {
+  if (!sources || sources.length === 0) return <>—</>;
+  const label = (s: NonNullable<TimesheetEntry["sources"]>[number]) =>
+    s.kiosk?.name || s.kioskName || (s.source ? punchSourceLabel(s.source) : s.kioskDeviceId ? "Kiosk" : "Web");
+
+  // Dedup by the visible label so the cell stays compact.
+  const seen = new Set<string>();
+  const items = sources.filter((s) => {
+    const k = label(s);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  return (
+    <span className="inline-flex flex-wrap gap-x-1">
+      {items.map((s, i) => {
+        const machine = s.kiosk?.name || s.kioskName;
+        const tipLines: string[] = [];
+        if (machine) {
+          tipLines.push(`Clocked at ${machine}`);
+          if (s.kioskLocation) tipLines.push(s.kioskLocation);
+        }
+        if (s.enteredBy) {
+          tipLines.push(`Entered by ${s.enteredBy}${s.enteredAt ? ` · ${formatEditWhen(s.enteredAt)}` : ""}`);
+        }
+        const text = `${label(s)}${i < items.length - 1 ? "," : ""}`;
+        if (tipLines.length === 0) return <span key={i}>{text}</span>;
+        return (
+          <Tooltip key={i}>
+            <TooltipTrigger asChild>
+              <span className="underline decoration-dotted underline-offset-2 cursor-help" data-testid={`source-${i}`}>{text}</span>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs">
+              {tipLines.map((l, j) => (
+                <div key={j} className="text-xs">{l}</div>
+              ))}
+            </TooltipContent>
+          </Tooltip>
+        );
+      })}
+    </span>
+  );
 }
 
 export type TimesheetResponse = {
@@ -921,7 +973,7 @@ export function EmployeeTimesheetTable({
                       ) : "—"}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground" data-testid={`text-timesheet-source-${e.date}`}>
-                      {formatSources(e.sources)}
+                      <SourcesCell sources={e.sources} />
                     </TableCell>
                     <TableCell data-testid={`badge-timesheet-status-${e.date}`}>
                       <div className="flex items-center gap-2">
@@ -992,7 +1044,7 @@ export function EmployeeTimesheetTable({
                           <span className="text-amber-600 font-semibold">{formatHoursMinutes(e.overtimeHours)}</span>
                         ) : "—"}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{i === 0 ? formatSources(e.sources) : ""}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{i === 0 ? <SourcesCell sources={e.sources} /> : ""}</TableCell>
                       <TableCell>{i === 0 ? <TimesheetStatusBadge entry={e} /> : null}</TableCell>
                       {actionsCellFor(canEdit ? editPunchFor(seg, e.date) : undefined)}
                     </TableRow>
