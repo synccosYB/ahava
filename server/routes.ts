@@ -5543,6 +5543,25 @@ export async function registerRoutes(
     },
   );
 
+  // Null every nullable FK reference to a punch_log row before deleting it, so
+  // the delete isn't rejected with a foreign-key violation (PG 23503, surfaced
+  // as "Invalid reference: id"). Mirrors the punch_removal resolver's cleanup.
+  // Finalized-payroll references are guarded separately by the caller.
+  const clearPunchReferencesForDelete = async (tx: any, punchId: string) => {
+    await tx.update(attendanceExceptions)
+      .set({ punchLogId: null })
+      .where(eq(attendanceExceptions.punchLogId, punchId));
+    await tx.update(payrollBatchRecordsTable)
+      .set({ punchLogId: null })
+      .where(eq(payrollBatchRecordsTable.punchLogId, punchId));
+    await tx.update(payrollAdjustmentsTable)
+      .set({ punchLogId: null })
+      .where(eq(payrollAdjustmentsTable.punchLogId, punchId));
+    await tx.update(biometricSupervisorOverridesTable)
+      .set({ punchLogId: null })
+      .where(eq(biometricSupervisorOverridesTable.punchLogId, punchId));
+  };
+
   // Merge a day's split half-punches into ONE complete shift. When a clock-in is
   // back-filled while a shift is open (or a clock-out lands on its own), a day can
   // end up with a clock-in-only punch AND a clock-out-only punch — it reads as a
@@ -5637,7 +5656,10 @@ export async function registerRoutes(
         if (completePunches.length > 0) {
           const removedIds = incompletePunches.map((p) => p.id);
           await db.transaction(async (tx) => {
-            for (const id of removedIds) await tx.delete(punchLogs).where(eq(punchLogs.id, id));
+            for (const id of removedIds) {
+              await clearPunchReferencesForDelete(tx, id);
+              await tx.delete(punchLogs).where(eq(punchLogs.id, id));
+            }
           });
           await writeAuditLog({
             actorUserId: actor.id,
@@ -5687,6 +5709,7 @@ export async function registerRoutes(
         const merged = await db.transaction(async (tx) => {
           for (const p of dayPunches) {
             if (p.id !== keep.id) {
+              await clearPunchReferencesForDelete(tx, p.id);
               await tx.delete(punchLogs).where(eq(punchLogs.id, p.id));
             }
           }
