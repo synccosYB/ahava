@@ -54,6 +54,18 @@ type RawPunch = {
   source: string | null;
 };
 
+// Editing the lunch break = editing the two punches it sits between: the break
+// START is the clock-OUT of the punch before lunch, the break END is the
+// clock-IN of the punch after lunch. We resolve those two punches by their times.
+type EditBreakState = {
+  date: string;
+  startPunch: RawPunch | null;
+  endPunch: RawPunch | null;
+  start: string; end: string;
+  origStart: string; origEnd: string;
+  reason: string;
+};
+
 // A punch edit submission. `routeBackpay` is set only on the resend that opts to
 // apply an edit to an already-paid week and queue the difference as back-pay.
 type EditVars = {
@@ -528,6 +540,63 @@ export function EmployeeTimesheetTable({
     });
   };
 
+  // --- Edit lunch break ------------------------------------------------------
+  // The break between two clock-out/clock-in punches (a folded short lunch).
+  // Editing it edits the backing punches: break start = the earlier punch's
+  // clock-OUT, break end = the later punch's clock-IN. Changing the end to more
+  // than an hour after the start turns the day into two separate shifts.
+  const [editBreak, setEditBreak] = useState<EditBreakState | null>(null);
+  const openEditBreak = (date: string, breakStartIso: string, breakEndIso: string) => {
+    const day = punchesByDate.get(date) ?? [];
+    const sameTime = (a: string | null, b: string) => !!a && new Date(a).getTime() === new Date(b).getTime();
+    const startPunch = day.find((p) => sameTime(p.clockOut, breakStartIso)) ?? null;
+    const endPunch = day.find((p) => sameTime(p.clockIn, breakEndIso)) ?? null;
+    setEditBreak({
+      date, startPunch, endPunch,
+      start: toLocalInput(breakStartIso), end: toLocalInput(breakEndIso),
+      origStart: toLocalInput(breakStartIso), origEnd: toLocalInput(breakEndIso),
+      reason: "",
+    });
+  };
+  const editBreakMutation = useMutation({
+    mutationFn: async (v: EditBreakState) => {
+      const reason = v.reason.trim() || "Edited lunch break";
+      // Patch only the side(s) that changed. Break START → the earlier punch's
+      // clock-OUT; break END → the later punch's clock-IN.
+      if (v.startPunch && v.start && v.start !== v.origStart) {
+        await apiRequest("PATCH", `/api/attendance/punches/${v.startPunch.id}`, {
+          clockIn: v.startPunch.clockIn, clockOut: fromLocalInput(v.start), workDate: v.startPunch.workDate, reason,
+        });
+      }
+      if (v.endPunch && v.end && v.end !== v.origEnd) {
+        await apiRequest("PATCH", `/api/attendance/punches/${v.endPunch.id}`, {
+          clockIn: fromLocalInput(v.end), clockOut: v.endPunch.clockOut, workDate: v.endPunch.workDate, reason,
+        });
+      }
+    },
+    onSuccess: () => {
+      invalidate();
+      queryClient.invalidateQueries({ queryKey: ["/api/payroll/exports"] });
+      setEditBreak(null);
+      toast({ title: "Lunch break updated" });
+    },
+    onError: (err: any) => {
+      if (isApiError(err) && err.code === "PAYROLL_FINALIZED") {
+        toast({ title: "This week was already sent to payroll", description: "Edit the individual punch instead, so the pay difference can be routed as back-pay.", variant: "destructive" });
+        return;
+      }
+      toast({ title: "Could not update the break", description: err?.message ?? "Please try again.", variant: "destructive" });
+    },
+  });
+  const submitEditBreak = () => {
+    if (!editBreak) return;
+    if (!editBreak.startPunch && !editBreak.endPunch) {
+      toast({ title: "Couldn't locate this break's punches", description: "Edit the clock times directly instead.", variant: "destructive" });
+      return;
+    }
+    editBreakMutation.mutate(editBreak);
+  };
+
   // Add / Delete / Split — the less-common repairs, kept as compact controls.
   const [addOpen, setAddOpen] = useState(false);
   const [addIn, setAddIn] = useState("");
@@ -963,7 +1032,21 @@ export function EmployeeTimesheetTable({
                       <EditedTime iso={e.clockOut} tz={data.timezone} mark={outPunchId ? marks[outPunchId] : undefined} field="clockOut" />
                     </TableCell>
                     <TableCell className="text-sm tabular-nums">{bk.start}</TableCell>
-                    <TableCell className="text-sm tabular-nums">{bk.end}</TableCell>
+                    <TableCell className="text-sm tabular-nums">
+                      <span className="inline-flex items-center gap-1">
+                        {bk.end}
+                        {canEdit && seg0?.breaks && seg0.breaks.length > 0 && (
+                          <Button
+                            size="icon" variant="ghost" className="h-6 w-6"
+                            title="Edit lunch break — when they clocked out and back in"
+                            onClick={() => openEditBreak(e.date, seg0.breaks![0].start, seg0.breaks![0].end)}
+                            data-testid={`button-edit-break-${e.date}`}
+                          >
+                            <Pencil className="h-3 w-3 text-muted-foreground" />
+                          </Button>
+                        )}
+                      </span>
+                    </TableCell>
                     <TableCell className="text-sm font-semibold tabular-nums" data-testid={`text-timesheet-hours-${e.date}`}>
                       {hoursCell(e.totalHours ?? e.referenceHours ?? null)}
                     </TableCell>
@@ -1142,6 +1225,56 @@ export function EmployeeTimesheetTable({
             <Button variant="outline" onClick={() => setEditPunch(null)} data-testid="button-timesheet-cancel-edit">Cancel</Button>
             <Button onClick={submitEdit} disabled={editMutation.isPending} data-testid="button-timesheet-save-edit">
               {editMutation.isPending ? "Saving…" : "Save"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Edit lunch break */}
+      <Dialog open={!!editBreak} onOpenChange={(open) => { if (!open) setEditBreak(null); }}>
+        <DialogContent data-testid="dialog-timesheet-edit-break">
+          <DialogHeader>
+            <DialogTitle>Edit lunch break</DialogTitle>
+            <DialogDescription>{editBreak ? formatDate(editBreak.date) : ""}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              The break is the time between clocking out for lunch and clocking back in.
+              If the break ends more than an hour after it starts, the day splits into two shifts.
+            </p>
+            <div className="space-y-1">
+              <Label htmlFor="ts-break-start">Break start (clocked out)</Label>
+              <Input
+                id="ts-break-start" type="datetime-local" value={editBreak?.start ?? ""}
+                disabled={!editBreak?.startPunch}
+                onChange={(ev) => setEditBreak((b) => b ? { ...b, start: ev.target.value } : b)}
+                data-testid="input-timesheet-break-start"
+              />
+              {!editBreak?.startPunch && <p className="text-xs text-muted-foreground">This side can't be edited here — use the row's pencil.</p>}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="ts-break-end">Break end (clocked back in)</Label>
+              <Input
+                id="ts-break-end" type="datetime-local" value={editBreak?.end ?? ""}
+                disabled={!editBreak?.endPunch}
+                onChange={(ev) => setEditBreak((b) => b ? { ...b, end: ev.target.value } : b)}
+                data-testid="input-timesheet-break-end"
+              />
+              {!editBreak?.endPunch && <p className="text-xs text-muted-foreground">This side can't be edited here — use the row's pencil.</p>}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="ts-break-reason">Reason (optional)</Label>
+              <Textarea
+                id="ts-break-reason" value={editBreak?.reason ?? ""}
+                onChange={(ev) => setEditBreak((b) => b ? { ...b, reason: ev.target.value } : b)}
+                placeholder="Why is this break being changed?" data-testid="input-timesheet-break-reason"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditBreak(null)} data-testid="button-timesheet-cancel-break">Cancel</Button>
+            <Button onClick={submitEditBreak} disabled={editBreakMutation.isPending} data-testid="button-timesheet-save-break">
+              {editBreakMutation.isPending ? "Saving…" : "Save"}
             </Button>
           </DialogFooter>
         </DialogContent>
