@@ -76,7 +76,7 @@ function AuthenticatedRouter() {
           </ProtectedRoute>
         )}</Route>
         <Route path="/employees">{() => (
-          <ProtectedRoute roles={["admin"]}>
+          <ProtectedRoute roles={["admin"]} anyPermission={["users.view"]}>
             <EmployeesPage />
           </ProtectedRoute>
         )}</Route>
