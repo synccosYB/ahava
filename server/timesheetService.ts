@@ -77,7 +77,20 @@ export interface TimesheetEntry {
   // Source attribution: the kiosk the punch came from, when any of the
   // day's punches were captured at a registered kiosk. `null` means a
   // web/manager-entered punch (or no punches at all on that day).
-  sources: Array<{ source: string | null; kioskDeviceId: string | null; kioskName: string | null; kiosk: { id: string; name: string } | null }>;
+  sources: Array<{
+    source: string | null;
+    kioskDeviceId: string | null;
+    kioskName: string | null;
+    kiosk: { id: string; name: string } | null;
+    // The machine's location description (e.g. "Third floor"), when known.
+    kioskLocation: string | null;
+    // Who manually entered this punch, and when — set only when the punch was
+    // created by someone OTHER than the employee (a manager/admin manual entry).
+    // null for self clock-ins (web / mobile / kiosk). Populated only on the
+    // timesheet-view path (withSourceDetail), not the payroll-status path.
+    enteredBy: string | null;
+    enteredAt: string | null;
+  }>;
   // True when this "Missing Punch" day is a split clock-in-only + clock-out-only
   // pair that can be merged into one shift via POST /api/attendance/punches/merge-day.
   canMerge?: boolean;
@@ -185,7 +198,7 @@ export async function buildEmployeeTimesheet(
   startDate: string,
   endDate: string,
   now: Date = new Date(),
-  opts?: { persistLedger?: boolean },
+  opts?: { persistLedger?: boolean; withSourceDetail?: boolean },
 ): Promise<TimesheetResult> {
   const punches = await storage.getAttendanceRecords(employee.id, startDate, endDate);
   const allTimeOff = await storage.getTimeOffRequestsByUser(employee.id);
@@ -269,9 +282,47 @@ export async function buildEmployeeTimesheet(
     if (p.kioskDeviceId) kioskIds.add(p.kioskDeviceId);
   }
   const kioskNameById = new Map<string, string>();
+  const kioskLocationById = new Map<string, string>();
   for (const id of Array.from(kioskIds)) {
     const d = await storage.getKioskDevice(id);
-    if (d) kioskNameById.set(id, d.name);
+    if (d) {
+      kioskNameById.set(id, d.name);
+      if (d.locationDescription) kioskLocationById.set(id, d.locationDescription);
+    }
+  }
+
+  // Manual-entry attribution (timesheet view only): map punchId → who created it
+  // + when, from the punch_log.created audit rows, but ONLY when the creator is
+  // someone other than the employee (a manager/admin manual entry). Skipped on
+  // the payroll-status path (withSourceDetail falsy) so that hot loop adds no
+  // audit reads. Best-effort: any failure leaves attribution blank.
+  const createdByPunch = new Map<string, { by: string; at: string | null }>();
+  if (opts?.withSourceDetail) {
+    try {
+      const punchIds = new Set(punches.map((p) => p.id));
+      const { logs } = await storage.getAuditLogsFiltered({ targetType: "punch_log", limit: 2000, offset: 0 });
+      const nameCache = new Map<string, string>();
+      const resolveName = async (uid: string): Promise<string> => {
+        if (nameCache.has(uid)) return nameCache.get(uid)!;
+        const u = await storage.getUser(uid);
+        const nm = u ? (`${u.firstName || ""} ${u.lastName || ""}`.trim() || u.email || "Unknown") : "Unknown";
+        nameCache.set(uid, nm);
+        return nm;
+      };
+      // Logs are newest-first; keep the EARLIEST create per punch (the original
+      // entry), so iterate and let later (older) rows overwrite.
+      for (const l of logs) {
+        if (l.action !== "punch_log.created") continue;
+        const pid = l.targetId;
+        if (!pid || !punchIds.has(pid)) continue;
+        const actorId = l.actorUserId;
+        // A self clock-in isn't a "manual entry" worth attributing.
+        if (!actorId || actorId === employee.id) continue;
+        createdByPunch.set(pid, { by: await resolveName(actorId), at: l.createdAt ? new Date(l.createdAt).toISOString() : null });
+      }
+    } catch (err) {
+      console.warn("Timesheet source attribution (created-by) failed:", err);
+    }
   }
 
   const start = new Date(startDate + "T00:00:00Z");
@@ -308,11 +359,17 @@ export async function buildEmployeeTimesheet(
         if (seen.has(key)) continue;
         seen.add(key);
         const name = p.kioskDeviceId ? (kioskNameById.get(p.kioskDeviceId) ?? null) : null;
+        const location = p.kioskDeviceId ? (kioskLocationById.get(p.kioskDeviceId) ?? null) : null;
+        // Attribution for this group's representative punch (manual entries only).
+        const created = createdByPunch.get(p.id) ?? null;
         out.push({
           source: p.source ?? null,
           kioskDeviceId: p.kioskDeviceId ?? null,
           kioskName: name,
           kiosk: p.kioskDeviceId && name ? { id: p.kioskDeviceId, name } : null,
+          kioskLocation: location,
+          enteredBy: created?.by ?? null,
+          enteredAt: created?.at ?? null,
         });
       }
       return out;
