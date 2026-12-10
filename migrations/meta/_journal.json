@@ -701,6 +701,13 @@
       "when": 1780502000000,
       "tag": "0099_alert_emails_enabled",
       "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1780502100000,
+      "tag": "0100_manager_section_permissions",
+      "breakpoints": true
     }
   ]
 }
